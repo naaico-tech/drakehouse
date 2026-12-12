@@ -18,11 +18,37 @@
   .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--dh-s3); margin-top: var(--dh-s2); }
   .actions input { width: 12rem; }
   .actions .spacer { flex: 1; }
+  /* Open queries, one tab each, kept in this browser. */
+  .qtabs { display: flex; flex-wrap: wrap; gap: 2px; margin-bottom: -1px; }
+  .qtabs [role=tab] { min-height: 2rem; padding: 0 var(--dh-s3); border-radius: var(--dh-radius) var(--dh-radius) 0 0; font: 12px var(--dh-mono);
+    max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dh-muted); }
+  .qtabs [role=tab][aria-selected=true] { color: var(--dh-fg); background: var(--dh-surface); }
+  .qtabs .close { margin-left: var(--dh-s2); }
+  .qtabs .add { min-height: 2rem; min-width: 2rem; padding: 0; }
+  /* The editor, in the panel's colours in both themes. */
+  .CodeMirror { height: 16rem; border: 1px solid var(--dh-line); border-radius: 0 var(--dh-radius) var(--dh-radius) var(--dh-radius);
+    background: var(--dh-surface); color: var(--dh-fg); font: 13px/1.5 var(--dh-mono); }
+  .CodeMirror-focused { outline: 2px solid var(--dh-accent); outline-offset: 1px; }
+  .CodeMirror-cursor { border-left-color: var(--dh-fg); }
+  .CodeMirror-gutters { background: var(--dh-surface); border-right: 1px solid var(--dh-line); }
+  .CodeMirror-linenumber { color: var(--dh-muted); }
+  .CodeMirror-selected, .CodeMirror-focused .CodeMirror-selected { background: color-mix(in srgb, var(--dh-accent) 25%, transparent); }
+  .cm-s-default .cm-keyword { color: var(--dh-accent); font-weight: 600; }
+  .cm-s-default .cm-string, .cm-s-default .cm-string-2 { color: var(--dh-good); }
+  .cm-s-default .cm-number, .cm-s-default .cm-atom { color: var(--dh-signal); }
+  .cm-s-default .cm-comment { color: var(--dh-muted); font-style: italic; }
+  .cm-s-default .cm-builtin, .cm-s-default .cm-variable-2 { color: var(--dh-fg); }
+  .CodeMirror-hints { background: var(--dh-surface); border: 1px solid var(--dh-line); font: 12px var(--dh-mono); z-index: 20; }
+  .CodeMirror-hint { color: var(--dh-fg); }
+  li.CodeMirror-hint-active { background: var(--dh-accent); color: var(--dh-on-accent); }
+  .running { display: flex; align-items: center; gap: var(--dh-s3); }
+  .stats td, .stats th { font-size: var(--dh-small); }
   @media (max-width: 48rem) { .workbench { grid-template-columns: 1fr; } .browser { max-height: 16rem; } }
-</style>{% endblock %}
+</style>
+<style>{% include "vendor/codemirror-5.65.21.css" %}</style>{% endblock %}
 {% block main %}
 <h1>Queries</h1>
-<p class="muted">Statements run through the gateway as you, {{ me.username }}, with your roles' grants, as from any
+<p class="muted">Queries run through the coordinator as you, {{ me.username }}, with your roles' grants, as from any
 SQL client. At most {{ max_rows }} rows are shown; Download CSV gets them all.</p>
 <div class="workbench">
 <aside class="browser" aria-label="Tables and saved queries">
@@ -32,7 +58,7 @@ SQL client. At most {{ max_rows }} rows are shown; Download CSV gets them all.</
     <li><a href="/queries?saved={{ s.id }}" title="{{ s.sql | truncate(200) }}">{{ s.name }}</a>
       <form class="inline" method="post" action="/queries/saved/{{ s.id }}/delete"><button data-confirm="Delete the saved query “{{ s.name }}”?" aria-label="Delete {{ s.name }}" title="Delete">×</button></form></li>
   {% endfor %}</ul>
-  {% else %}<p class="muted">None yet: write a statement, name it and Save.</p>{% endif %}
+  {% else %}<p class="muted">None yet: write a query, name it and Save.</p>{% endif %}
   <h2>Tables you can read</h2>
   {% if tables_error %}<p class="muted">Couldn't list them: {{ tables_error }}</p>
   {% elif tables %}
@@ -44,33 +70,22 @@ SQL client. At most {{ max_rows }} rows are shown; Download CSV gets them all.</
   {% endfor %}</ul>
   {% else %}<p class="muted">None: your roles grant no reads yet.</p>{% endif %}
 </aside>
-<form method="post" action="/queries">
-  <label for="sql">SQL</label>
+<form method="post" action="/queries" id="editor">
+  <div class="qtabs" role="tablist" aria-label="Open queries" hidden></div>
+  <label for="sql" class="visually-hidden">SQL</label>
   <textarea id="sql" name="sql" rows="12" required spellcheck="false" autofocus>{{ sql }}</textarea>
   <div class="actions">
-    <button class="primary">Run</button>
+    <button class="primary" id="run">Run</button>
     <button formaction="/queries/csv">Download CSV</button>
     <span class="spacer"></span>
     <input type="text" name="name" maxlength="100" placeholder="Name" aria-label="Name to save it as">
     <button formaction="/queries/saved">Save</button>
   </div>
-  <p class="muted">Ctrl+Enter (⌘+Enter on a Mac) runs it. Click a table or column on the left to put its name in at the cursor.</p>
+  <p class="muted">Ctrl+Enter (⌘+Enter on a Mac) runs it, Ctrl+Space completes a table or column name. Click a table or
+  column on the left to put its name in at the cursor. Open queries stay in tabs in this browser.</p>
 </form>
 </div>
-<script>
-  const sqlBox = document.getElementById('sql');
-  sqlBox.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) e.target.form.requestSubmit(); });
-  // A table or column name from the side panel goes in at the cursor.
-  document.querySelector('.browser').addEventListener('click', e => {
-    const b = e.target.closest('[data-insert]'); if (!b) return;
-    e.preventDefault();  // in a summary, insert rather than open
-    sqlBox.focus(); sqlBox.setRangeText(b.dataset.insert, sqlBox.selectionStart, sqlBox.selectionEnd, 'end');
-  });
-  document.getElementById('table-filter')?.addEventListener('input', e => {
-    const q = e.target.value.toLowerCase();
-    for (const li of document.querySelectorAll('#tables > li')) li.hidden = !li.textContent.toLowerCase().includes(q);
-  });
-</script>
+<div id="outcome" aria-live="polite"><div>
 {% if notice %}<p class="success" role="status">{{ notice }}</p>{% endif %}
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 {% if result %}
@@ -80,25 +95,184 @@ SQL client. At most {{ max_rows }} rows are shown; Download CSV gets them all.</
   <tbody>{% for r in result.rows %}<tr>{% for v in r %}<td>{% if v is none %}<span class="muted">NULL</span>{% else %}{{ v }}{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody>
 </table>
 {% endif %}
+</div></div>
+
 <h2>History</h2>
-<p class="muted">{% if everyone %}Everyone's statements{% else %}Your statements{% endif %} through the gateway, from any
-SQL client and this page, newest first: the latest {{ history | length }}. Each gateway writes them every few seconds,
-and they are kept for {{ keep_days }} days.</p>
+<p class="muted">{% if everyone %}Everyone's queries{% else %}Your queries{% endif %} through the coordinator, from any
+SQL client and this page, newest first: the latest {{ history | length }}{% if filters.user or filters.outcome or filters.worker %} that match{% endif %}.
+Each coordinator writes them every few seconds, and they are kept for {{ keep_days }} days. Open one for its whole SQL.</p>
+<form method="get" action="/queries" class="filters">
+  {% if everyone %}<label>User <input type="text" name="user" value="{{ filters.user }}" size="14"></label>{% endif %}
+  <label>Outcome <select name="outcome"><option value="">any</option>
+    {% for o in ('ok', 'failed', 'refused') %}<option{% if filters.outcome == o %} selected{% endif %}>{{ o }}</option>{% endfor %}</select></label>
+  <label>Worker <select name="worker"><option value="">any</option>
+    {% for w in workers %}<option{% if filters.worker == w %} selected{% endif %}>{{ w }}</option>{% endfor %}</select></label>
+  <button>Filter</button>{% if filters.user or filters.outcome or filters.worker %} <a href="/queries">Clear</a>{% endif %}
+</form>
 {% if history %}
 <table data-table>
-  <thead><tr><th>When (UTC)</th>{% if everyone %}<th data-dh-filter>User</th>{% endif %}<th>SQL</th><th>Rows</th><th>Time</th><th data-dh-filter>Outcome</th><th>Error</th></tr></thead>
+  <thead><tr><th>When (UTC)</th>{% if everyone %}<th>User</th>{% endif %}<th>SQL</th><th>Rows</th><th>Time</th><th>Worker</th><th>Outcome</th><th>Error</th></tr></thead>
   <tbody>
   {% for h in history %}
-  <tr><td><time>{{ h.at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td>{% if everyone %}<td>{{ h.username }}</td>{% endif %}
+  <tr><td><a href="/queries/{{ h.id }}"><time>{{ h.at.strftime('%Y-%m-%d %H:%M:%S') }}</time></a></td>{% if everyone %}<td>{{ h.username }}</td>{% endif %}
       <td><code>{{ h.sql | truncate(300) }}</code></td><td>{{ h.rows if h.rows is not none else '' }}</td>
-      <td>{{ '%.0f' % h.duration_ms }} ms</td>
+      <td>{{ '%.0f' % h.duration_ms }} ms</td><td>{% if h.quack %}<code>{{ h.quack }}</code>{% endif %}</td>
       <td>{% if h.refused %}<span class="badge failed">refused</span>{% elif h.error %}<span class="badge failed">failed</span>{% else %}<span class="badge success">ok</span>{% endif %}</td>
       <td>{{ h.error or '' }}</td></tr>
   {% endfor %}
   </tbody>
 </table>
+{% elif filters.user or filters.outcome or filters.worker %}
+<p class="muted">No query matches. <a href="/queries">Clear the filters</a>.</p>
 {% else %}
-<p class="muted">No statements yet. Run one above, or connect any SQL client with a <a href="/tokens">token</a>.</p>
+<p class="muted">No queries yet. Run one above, or connect any SQL client with a <a href="/tokens">token</a>.</p>
 {% endif %}
 {% endblock %}
-{% block scripts %}{% include "tables.html" %}{% endblock %}
+{% block scripts %}{% include "tables.html" %}
+<script src="/vendor/codemirror-5.65.21.js"></script>
+<script>
+(() => {
+  const box = document.getElementById('sql'), form = box.form, outcome = document.getElementById('outcome');
+  const runButton = document.getElementById('run');
+  const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+  if (!window.CodeMirror) {  // the editor didn't load: the textarea and the form still work
+    box.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) form.requestSubmit(runButton); });
+    return;
+  }
+  const tables = Object.fromEntries({{ tables | tojson }}.map(t => [t.name, t.columns.map(c => c[0])]));
+  const cm = CodeMirror.fromTextArea(box, {
+    mode: 'text/x-pgsql', lineNumbers: true, hintOptions: {tables, completeSingle: false},
+    extraKeys: {'Ctrl-Enter': () => run(), 'Cmd-Enter': () => run(), 'Ctrl-Space': 'autocomplete',
+                Tab: false, 'Shift-Tab': false},  // Tab leaves the editor, so the keyboard isn't trapped in it
+  });
+  cm.getInputField().setAttribute('aria-label', 'SQL');
+  box.required = false;  // hidden now, so the browser couldn't point at it; run() and the server refuse an empty query
+  cm.on('inputRead', (_, change) => { if (/^[\w.]$/.test(change.text.join(''))) cm.showHint(); });  // suggest while typing
+
+  // ---- open queries, as tabs kept in this browser ----
+  const key = 'limnos.queries.{{ me.username }}', bar = document.querySelector('.qtabs');
+  let state;
+  try { state = JSON.parse(localStorage.getItem(key)); } catch { state = null; }
+  if (!state || !Array.isArray(state.tabs) || !state.tabs.length) state = {tabs: [{sql: ''}], at: 0};
+  state.at = Math.min(state.at || 0, state.tabs.length - 1);
+  const given = box.defaultValue;  // from ?saved=, ?sql= or a run without the editor's script: it opens in a tab
+  if (given && given !== state.tabs[state.at].sql) {
+    if (state.tabs[state.at].sql.trim()) { state.tabs.push({sql: given}); state.at = state.tabs.length - 1; }
+    else state.tabs[state.at].sql = given;
+  }
+  const results = new Map();  // tab -> the outcome it last showed, for this visit only
+  if (outcome.firstElementChild.children.length) results.set(state.tabs[state.at], outcome.firstElementChild);
+  const save = () => { try { localStorage.setItem(key, JSON.stringify(state)); } catch { /* storage off or full */ } };
+  const label = (t, i) => (t.sql.trim().split('\n')[0] || `Query ${i + 1}`).slice(0, 40);
+  const show = () => outcome.replaceChildren(...(results.has(state.tabs[state.at]) ? [results.get(state.tabs[state.at])] : []));
+  function drawTabs() {
+    bar.hidden = false;
+    bar.replaceChildren(...state.tabs.map((t, i) => {
+      const b = el('button', {type: 'button', title: t.sql.slice(0, 300), tabIndex: i === state.at ? 0 : -1}, label(t, i));
+      b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', i === state.at);
+      if (state.tabs.length > 1) {
+        const x = el('span', {className: 'close', textContent: '×', title: 'Close (Delete)'});
+        x.setAttribute('aria-hidden', 'true');
+        b.append(x);
+      }
+      b.addEventListener('click', e => e.target.classList.contains('close') ? close(i) : pick(i));
+      b.addEventListener('keydown', e => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          pick((i + (e.key === 'ArrowRight' ? 1 : -1) + state.tabs.length) % state.tabs.length);
+          bar.querySelector('[aria-selected=true]').focus();
+        } else if (e.key === 'Delete' && state.tabs.length > 1) close(i);
+      });
+      return b;
+    }), el('button', {type: 'button', className: 'add', textContent: '+', title: 'New query',
+                      onclick: () => { state.tabs.push({sql: ''}); pick(state.tabs.length - 1); cm.focus(); }}));
+  }
+  function pick(i) {
+    state.at = i;
+    cm.setValue(state.tabs[i].sql); cm.clearHistory();
+    show(); save(); drawTabs();
+  }
+  function close(i) {
+    results.delete(state.tabs[i]);
+    state.tabs.splice(i, 1);
+    pick(Math.min(i < state.at ? state.at - 1 : state.at, state.tabs.length - 1));
+  }
+  cm.setValue(state.tabs[state.at].sql);
+  cm.on('change', () => { state.tabs[state.at].sql = cm.getValue(); save(); clearTimeout(drawTabs.t); drawTabs.t = setTimeout(drawTabs, 300); });
+  save(); drawTabs();
+
+  // A table or column name from the side panel goes in at the cursor.
+  document.querySelector('.browser').addEventListener('click', e => {
+    const b = e.target.closest('[data-insert]'); if (!b) return;
+    e.preventDefault();  // in a summary, insert rather than open
+    cm.replaceSelection(b.dataset.insert); cm.focus();
+  });
+  document.getElementById('table-filter')?.addEventListener('input', e => {
+    const q = e.target.value.toLowerCase();
+    for (const li of document.querySelectorAll('#tables > li')) li.hidden = !li.textContent.toLowerCase().includes(q);
+  });
+
+  // ---- running, with Cancel ----
+  form.addEventListener('submit', e => {
+    cm.save();
+    if (!e.submitter || e.submitter === runButton) { e.preventDefault(); run(); }  // Download CSV and Save post as before
+  });
+  async function run() {
+    const sql = cm.getValue(), tab = state.tabs[state.at];
+    if (!sql.trim() || runButton.disabled) return;
+    const started = Date.now(), timer = el('span', {textContent: '0 s'});
+    const cancel = el('button', {type: 'button', textContent: 'Cancel'});
+    const pending = el('div', {}, el('p', {className: 'running', role: 'status'}, 'Running… ', timer, cancel));
+    const tick = setInterval(() => timer.textContent = `${Math.round((Date.now() - started) / 1000)} s`, 1000);
+    let done = false;
+    cancel.onclick = async () => {
+      cancel.disabled = true; cancel.textContent = 'Cancelling…';
+      // Its coordinator reports what runs every two seconds: until it has, ask again.
+      for (let tries = 0; tries < 10 && !done; tries++) {
+        const r = await fetch('/queries/cancel', {method: 'POST', body: new URLSearchParams({sql}),
+                                                   headers: {Accept: 'application/json'}}).catch(() => null);
+        if (r && r.ok) return;
+        await new Promise(ok => setTimeout(ok, 1000));
+      }
+      if (!done) cancel.textContent = 'Couldn’t cancel';
+    };
+    runButton.disabled = true;
+    results.set(tab, pending); if (tab === state.tabs[state.at]) show();
+    let body;
+    try {
+      const r = await fetch('/queries/run', {method: 'POST', body: new URLSearchParams({sql}), headers: {Accept: 'application/json'}});
+      body = r.ok ? await r.json() : {error: (await r.json().catch(() => ({}))).detail || `The panel answered ${r.status}`};
+    } catch (err) { body = {error: 'The panel could not be reached: ' + err.message}; }
+    done = true; clearInterval(tick); runButton.disabled = false;
+    results.set(tab, render(body, (Date.now() - started) / 1000)); if (tab === state.tabs[state.at]) show();
+  }
+
+  // ---- a result, with statistics per column over the rows shown ----
+  function render(body, seconds) {
+    if (body.error) return el('p', {className: 'error', role: 'alert', textContent: body.error});
+    const {columns, rows, truncated} = body.result;
+    const wrap = el('div', {}, el('p', {className: 'muted', textContent:
+      `${rows.length} row${rows.length === 1 ? '' : 's'} in ${seconds.toFixed(1)} s` +
+      (truncated ? `; only the first ${rows.length} are shown, Download CSV gets them all.` : '.')}));
+    if (!columns.length) return wrap;
+    const table = el('table', {}, el('tr', {}, ...columns.map(c => el('th', {textContent: c}))));
+    for (const r of rows) table.append(el('tr', {}, ...r.map(v => v === null
+      ? el('td', {}, el('span', {className: 'muted', textContent: 'NULL'})) : el('td', {textContent: String(v)}))));
+    const fmt = v => v === undefined ? '' : String(v).length > 40 ? String(v).slice(0, 39) + '…' : String(v);
+    const stats = el('table', {className: 'stats'}, el('tr', {}, ...['Column', 'Nulls', 'Distinct', 'Min', 'Max', 'Mean'].map(h => el('th', {textContent: h}))));
+    columns.forEach((c, i) => {
+      const present = rows.map(r => r[i]).filter(v => v !== null);
+      const nums = present.length > 0 && present.every(v => typeof v === 'number');
+      const sorted = nums ? present.slice().sort((a, b) => a - b) : present.map(String).sort();
+      stats.append(el('tr', {}, el('td', {}, el('code', {textContent: c})), el('td', {textContent: rows.length - present.length}),
+        el('td', {textContent: new Set(present.map(String)).size}), el('td', {textContent: fmt(sorted[0])}),
+        el('td', {textContent: fmt(sorted[sorted.length - 1])}),
+        el('td', {textContent: nums ? (present.reduce((a, b) => a + b, 0) / present.length).toPrecision(6) : ''})));
+    });
+    wrap.append(el('div', {className: 'scroll'}, table),
+      el('details', {className: 'how'}, el('summary', {textContent: 'Column statistics'}),
+         el('p', {className: 'muted', textContent: `Over the ${rows.length} rows shown.`}), el('div', {className: 'scroll'}, stats)));
+    return wrap;
+  }
+})();
+</script>
+{% endblock %}

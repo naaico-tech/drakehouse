@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Query #{{ query.id }}{% endblock %}
+{% block main %}
+{% set q = query %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/queries">Queries</a> <span aria-hidden="true">›</span> <span aria-current="page">#{{ q.id }}</span></nav>
+<div class="page-head"><h1>Query #{{ q.id }}
+  {% if q.refused %}<span class="badge failed">refused</span>{% elif q.error %}<span class="badge failed">failed</span>{% else %}<span class="badge success">ok</span>{% endif %}</h1>
+  <a class="button primary" href="/queries?sql={{ q.sql | urlencode }}">Open in editor</a></div>
+<dl class="facts">
+  <dt>Started (UTC)</dt><dd><time>{{ q.at.strftime('%Y-%m-%d %H:%M:%S') }}</time></dd>
+  <dt>User</dt><dd>{{ q.username }}</dd>
+  <dt>Through</dt><dd>{% if q.token %}the token “{{ q.token }}”{% elif q.token_id %}a token since revoked{% else %}the break-glass token{% endif %}</dd>
+  <dt>Worker</dt><dd>{% if q.quack %}<code>{{ q.quack }}</code>{% else %}<span class="muted">none: it never got a query slot</span>{% endif %}</dd>
+  <dt>Took</dt><dd>{{ '%.0f' % q.duration_ms }} ms</dd>
+  <dt>Rows</dt><dd>{{ q.rows if q.rows is not none else '' }}{% if q.rows is none %}<span class="muted">it didn't run</span>{% endif %}</dd>
+</dl>
+{% if q.error %}<p class="error" role="alert">{{ q.error }}</p>{% endif %}
+<h2>SQL</h2>
+<div class="copy"><pre>{{ q.sql }}</pre></div>
+<p class="muted">The log keeps a statement's first 4,000 characters, with bound parameters filled in.</p>
+{% endblock %}

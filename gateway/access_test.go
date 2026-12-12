@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -22,7 +23,7 @@ func planner(t *testing.T) func(p *principal, q string) error {
 	t.Helper()
 	db := openDuckDB(t)
 	for _, q := range []string{
-		"ATTACH ':memory:' AS lake",
+		"ATTACH ':memory:' AS lake", "CREATE MACRO lake.current_snapshot() AS TABLE SELECT 1::UBIGINT AS id",
 		"CREATE SCHEMA lake.sales", "CREATE SCHEMA lake.crm", "CREATE SCHEMA lake.stage",
 		"CREATE TABLE lake.sales.orders (id INT, customer INT, amount INT)",
 		"CREATE TABLE lake.crm.customers (id INT, name VARCHAR)",
@@ -40,8 +41,9 @@ func planner(t *testing.T) func(p *principal, q string) error {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
+	cleanConns.Store(conn, true)
 	return func(p *principal, q string) error {
-		_, done, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
+		_, done, _, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
 		if err == nil {
 			done()
 		}
@@ -53,7 +55,7 @@ func planner(t *testing.T) func(p *principal, q string) error {
 func catalogRows(t *testing.T, conn *sql.Conn, p *principal, q string) ([]string, error) {
 	t.Helper()
 	ctx := context.WithValue(context.Background(), principalKey{}, p)
-	run, done, err := allow(ctx, conn, q)
+	run, done, _, err := allow(ctx, conn, q)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +189,7 @@ func TestAllow(t *testing.T) {
 func TestCatalog(t *testing.T) {
 	db := openDuckDB(t)
 	for _, q := range []string{
-		"ATTACH ':memory:' AS lake",
+		"ATTACH ':memory:' AS lake", "CREATE MACRO lake.current_snapshot() AS TABLE SELECT 1::UBIGINT AS id",
 		"CREATE SCHEMA lake.sales", "CREATE SCHEMA lake.crm", "CREATE SCHEMA lake.stage", `CREATE SCHEMA lake."Odd ""name"""`,
 		"CREATE TABLE lake.sales.orders (id INT, amount DECIMAL(18, 3), tags VARCHAR[], meta STRUCT(a INT, \"b c\" VARCHAR))",
 		"CREATE TABLE lake.crm.customers (id INT, name VARCHAR)",
@@ -255,6 +257,92 @@ func TestCatalog(t *testing.T) {
 	}
 }
 
+// TestCheckCache checks that a repeat of a lake read at the same snapshot reuses the tables found
+// by planning it, still checked per caller, and that a new snapshot plans it again.
+func TestCheckCache(t *testing.T) {
+	db := openDuckDB(t)
+	for _, q := range []string{
+		"ATTACH ':memory:' AS lake", "CREATE MACRO lake.current_snapshot() AS TABLE SELECT 1::UBIGINT AS id",
+		"CREATE SCHEMA lake.sales", "CREATE SCHEMA lake.crm",
+		"CREATE TABLE lake.sales.orders (id INT)", "CREATE TABLE lake.crm.customers (id INT)",
+		"CREATE VIEW lake.sales.v AS SELECT * FROM lake.sales.orders",
+		"CREATE TABLE tokens (t VARCHAR)",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cleanConns.Store(conn, true)
+	defer cleanConns.Delete(conn)
+	exec := func(q string) {
+		if _, err := conn.ExecContext(context.Background(), q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	reader := &principal{name: "reader", grants: []grant{{schema: "sales"}}}
+	nobody := &principal{name: "nobody"}
+	check := func(p *principal, q string, want codes.Code) {
+		t.Helper()
+		_, done, _, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
+		if err == nil {
+			done()
+		}
+		if status.Code(err) != want {
+			t.Errorf("%s, %q: got %v, want %v", p.name, q, err, want)
+		}
+	}
+	const q = "SELECT * FROM lake.sales.v"
+	check(reader, q, codes.OK)
+	check(nobody, q, codes.PermissionDenied) // a hit is still checked against the caller's grants
+	if _, ok := checks.get(sha256.Sum256([]byte(q))); !ok {
+		t.Fatal("a lake read was not cached")
+	}
+	// allow says whether the statement writes nothing, on a hit as on a miss (see DoGetStatement).
+	writer := &principal{name: "writer", grants: []grant{{schema: "sales", write: true}}}
+	for _, c := range []struct {
+		p    *principal
+		q    string
+		want bool
+	}{{reader, q, true}, {reader, "SELECT * FROM lake.sales.orders", true}, {writer, "INSERT INTO lake.sales.orders VALUES (1)", false}} {
+		_, done, v, err := allow(context.WithValue(context.Background(), principalKey{}, c.p), conn, c.q)
+		if ro := v.readOnly; err != nil || ro != c.want {
+			t.Errorf("%q: readOnly %v, %v; want %v", c.q, v.readOnly, err, c.want)
+		} else {
+			done()
+		}
+	}
+
+	// The view now reads an ungranted table. At the same snapshot the cached tables are used (in
+	// DuckLake replacing it makes a new snapshot); at the next snapshot it is planned again.
+	exec("CREATE OR REPLACE VIEW lake.sales.v AS SELECT * FROM lake.crm.customers")
+	check(reader, q, codes.OK)
+	exec("CREATE OR REPLACE MACRO lake.current_snapshot() AS TABLE SELECT 2::UBIGINT AS id")
+	check(reader, q, codes.PermissionDenied)
+
+	// A session an admin or a pin has used may resolve names differently: the cache isn't used.
+	exec("CREATE OR REPLACE VIEW lake.sales.v AS SELECT * FROM lake.sales.orders")
+	exec("CREATE OR REPLACE MACRO lake.current_snapshot() AS TABLE SELECT 3::UBIGINT AS id")
+	check(reader, q, codes.OK) // cached at snapshot 3
+	exec("CREATE OR REPLACE VIEW lake.sales.v AS SELECT * FROM lake.crm.customers")
+	check(reader, q, codes.OK) // a hit
+	cleanConns.Delete(conn)
+	check(reader, q, codes.PermissionDenied)
+	cleanConns.Store(conn, true)
+
+	// Statements that read outside the lake, read catalog metadata or write are never cached.
+	for _, q := range []string{"SELECT * FROM tokens", "SELECT * FROM duckdb_tables()", "INSERT INTO lake.sales.orders VALUES (1)"} {
+		_, _, _, _ = allow(context.WithValue(context.Background(), principalKey{}, reader), conn, q)
+		if _, ok := checks.get(sha256.Sum256([]byte(q))); ok {
+			t.Errorf("%q was cached", q)
+		}
+	}
+}
+
 func TestTablesInFailsClosed(t *testing.T) {
 	scan := func(fd string) string {
 		return `{"type":"LOGICAL_GET","qname":{"path":["system","main","ducklake_scan"]},"function_data":` + fd + `}`
@@ -278,6 +366,12 @@ func TestTablesInFailsClosed(t *testing.T) {
 		{"no statement", ok(""), codes.InvalidArgument, 0},
 		{"two statements", `{"error":false,"plans":[{"type":"LOGICAL_DUMMY_SCAN"},{"type":"LOGICAL_DUMMY_SCAN"}]}`, codes.InvalidArgument, 0},
 		{"a planning error it can't classify", `{"error":true,"error_type":"not implemented","error_message":"PostgresScanSerialize"}`, codes.PermissionDenied, 0},
+		{"a pushed-down connector read", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos__pg"},{"value":"SELECT 1"}],"named_parameters":[{"key":"modifies_database","value":{"value":false}}]}`), codes.OK, 1},
+		{"a pushed-down write", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos__pg"},{"value":"DELETE"}],"named_parameters":[{"key":"modifies_database","value":{"value":true}}]}`), codes.PermissionDenied, 0},
+		{"postgres_query on DuckLake's catalog database", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"__ducklake_metadata_lake"},{"value":"SELECT 1"}]}`), codes.PermissionDenied, 0},
+		{"postgres_query on a catalog that isn't a connector's", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos"},{"value":"SELECT 1"}]}`), codes.PermissionDenied, 0},
+		{"postgres_query without a catalog", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]}}`), codes.PermissionDenied, 0},
+		{"postgres_query without SQL", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos__pg"}]}`), codes.PermissionDenied, 0},
 		{"a lockdown refusal", `{"error":true,"error_type":"permission","error_message":"file system operations are disabled"}`, codes.PermissionDenied, 0},
 		{"a syntax error", `{"error":true,"error_type":"parser","error_message":"syntax error"}`, codes.InvalidArgument, 0},
 		{"not JSON", `garbage`, codes.Internal, 0},
@@ -290,8 +384,35 @@ func TestTablesInFailsClosed(t *testing.T) {
 	}
 }
 
+// TestConnectorReads checks what a postgres_query scan counts as reading: one table for the SQL of
+// the Quack server's views, the whole connector for anything else.
+func TestConnectorReads(t *testing.T) {
+	pq := func(sql string) string {
+		b, _ := json.Marshal(sql)
+		return `{"error":false,"plans":[{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},` +
+			`"parameters":[{"value":"POS__pg"},{"value":` + string(b) + `}]}]}`
+	}
+	cases := []struct{ sql, want string }{
+		{`SELECT * FROM "public"."orders"`, "|pos|public|orders"},
+		{`SELECT * FROM "we""ird"."a.b"`, `|pos|we"ird|a.b`},
+		{`SELECT * FROM "public"."orders" WHERE true`, "|pos"},
+		{`SELECT * FROM "public"."orders"; SELECT * FROM "hr"."pay"`, "|pos"},
+		{`SELECT * FROM "public"."orders", "hr"."pay"`, "|pos"},
+		{`SELECT * FROM public.orders`, "|pos"},
+		{`select * from "public"."orders"`, "|pos"},
+		{`SELECT * FROM "public"."orders"` + "\n", "|pos"},
+	}
+	for _, c := range cases {
+		reads, _, _, err := tablesIn([]byte(pq(c.sql)))
+		if err != nil || len(reads) != 1 || strings.Join(reads[0], "|") != c.want {
+			t.Errorf("%q: got %v, %v; want %s", c.sql, reads, err, c.want)
+		}
+	}
+}
+
 func TestMay(t *testing.T) {
-	p := &principal{grants: []grant{{schema: "Sales"}, {schema: "crm", table: "regions", write: true}}}
+	p := &principal{grants: []grant{{schema: "Sales"}, {schema: "crm", table: "regions", write: true}}, sources: map[string][][2]string{
+		"pos": nil, "erp": {{"public", "orders"}, {"Sales", "Big Deals"}}, "hr": {}}}
 	cases := []struct {
 		path  []string
 		write bool
@@ -307,6 +428,22 @@ func TestMay(t *testing.T) {
 		{[]string{"memory", "sales", "orders"}, false, false},
 		{[]string{"sales", "orders"}, false, false},
 		{[]string{"lake", "sales", "orders", "x"}, false, false},
+		{[]string{"", "POS"}, false, true},
+		{[]string{"", "pos", "public", "anything"}, false, true},
+		{[]string{"", "pos"}, true, false},
+		{[]string{"", "erp", "public", "orders"}, false, true},
+		{[]string{"", "ERP", "Sales", "Big Deals"}, false, true},
+		{[]string{"", "erp", "sales", "big deals"}, false, false}, // PostgreSQL names: exact
+		{[]string{"", "erp", "public", "customers"}, false, false},
+		{[]string{"", "erp"}, false, false}, // arbitrary SQL needs every table
+		{[]string{"", "erp", "public", "orders"}, true, false},
+		{[]string{"", "hr", "public", "pay"}, false, false},
+		{[]string{"", "hr"}, false, false},
+		{[]string{"", "crm"}, false, false},
+		{[]string{"pos", "public", "anything"}, false, false}, // a qualified name, not a connector read
+		{[]string{"pos"}, false, false},
+		{[]string{"lake"}, false, false},
+		{[]string{""}, false, false},
 	}
 	for _, c := range cases {
 		if got := p.may(c.path, c.write); got != c.want {

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Add a user{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/users">Users</a> <span aria-hidden="true">›</span> <span aria-current="page">Add a user</span></nav>
+<h1>Add a user</h1>
+<p class="muted">An invite link lets them choose their own password; or set a one-time password they change at first sign-in.</p>
+<form method="post" action="/invites">
+  <fieldset>
+    <legend>Invite a user</legend>
+    <label>Username <input type="text" name="username" required pattern="[a-z0-9][a-z0-9._\-]{0,62}"></label>
+    <label>Expires after <select name="expires_minutes">
+      <option value="60">1 hour</option><option value="1440">1 day</option>
+      <option value="4320" selected>3 days</option><option value="10080">7 days</option></select></label><br>
+    {% for r in roles %}<label><input type="checkbox" name="roles" value="{{ r.name }}"> {{ r.label }}</label>{% endfor %}<br>
+    <button>Make invite link</button> <span class="muted">They choose their own password through the link, which works once.</span>
+  </fieldset>
+</form>
+<form method="post" action="/users">
+  <fieldset>
+    <legend>Add a user</legend>
+    <label>Username <input type="text" name="username" required pattern="[a-z0-9][a-z0-9._\-]{0,62}"></label>
+    <label>One-time password <input type="password" name="password" autocomplete="new-password" minlength="12" required></label><br>
+    {% for r in roles %}<label><input type="checkbox" name="roles" value="{{ r.name }}"> {{ r.label }}</label>{% endfor %}<br>
+    <button>Add user</button> <span class="muted">They choose their own password at first sign-in.</span>
+  </fieldset>
+</form>
+{% endblock %}

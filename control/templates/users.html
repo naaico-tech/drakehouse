@@ -1,34 +1,21 @@
 {% extends "base.html" %}
 {% block title %}Users{% endblock %}
 {% block main %}
-<h1>Users</h1>
+{% import "macros.html" as ui %}
+{{ ui.head('Users', '/users/new', 'Add user') }}
 {% if invite %}
 <p><strong>Invite link for {{ invite.username }}. Copy it now: it won't be shown again.</strong>
 It works once, until <time>{{ invite.expires_at.strftime('%Y-%m-%d %H:%M') }}</time> UTC.</p>
 <div class="copy"><pre class="secret">{{ invite.link }}</pre></div>
 {% endif %}
-<table>
-  <tr><th>User</th><th>Roles</th><th>Effective permissions</th><th></th></tr>
-  {% for u in users %}
-  <tr>
-    <td>{{ u.username }}{% if u.disabled %} <span class="muted">(disabled)</span>{% endif %}
-        {% if u.kind == 'service' %}<br><span class="muted">service account for project {{ u.project }}</span>
-        {% elif u.must_change_password %}<br><span class="muted">must change password</span>{% endif %}</td>
-    <td>
-      <form method="post" action="/users/{{ u.id }}/roles">
-        {% for r in roles %}
-        <label><input type="checkbox" name="roles" value="{{ r.name }}" {{ 'checked' if r.name in u.roles }}> {{ r.label }}</label><br>
-        {% endfor %}
-        <button>Save roles</button>
-      </form>
-    </td>
-    <td>{% for p in u.permissions %}{{ PERMISSIONS[p] }}<br>{% else %}<span class="muted">none</span>{% endfor %}</td>
-    <td>{% if u.id != me.id %}
-      <form class="inline" method="post" action="/users/{{ u.id }}/{{ 'enable' if u.disabled else 'disable' }}"><button>{{ 'Enable' if u.disabled else 'Disable' }}</button></form>
-      {% if u.kind != 'service' %}<form class="inline" method="post" action="/users/{{ u.id }}/delete"><button data-confirm="Delete the user {{ u.username }}? This can't be undone.">Delete</button></form>{% endif %}
-    {% endif %}</td>
-  </tr>
-  {% endfor %}
+<table data-table>
+  <thead><tr><th>User</th><th data-dh-filter>Kind</th><th>Roles</th><th data-dh-filter>State</th></tr></thead>
+  <tbody>{% for u in users %}
+  <tr><td><a href="/users/{{ u.id }}">{{ u.username }}</a>{% if u.id == me.id %} <span class="muted">(you)</span>{% endif %}</td>
+    <td>{% if u.kind == 'service' %}service account{% if u.project %} for <a href="/projects/{{ u.project_id }}">{{ u.project }}</a>{% endif %}{% else %}person{% endif %}</td>
+    <td>{% for r in u.roles %}<a href="/roles/{{ r }}">{{ r }}</a>{{ ', ' if not loop.last }}{% else %}<span class="muted">none</span>{% endfor %}</td>
+    <td>{% if u.disabled %}<span class="badge disabled">disabled</span>{% elif u.must_change_password %}must change password{% else %}active{% endif %}</td></tr>
+  {% endfor %}</tbody>
 </table>
 <h2>Invite links</h2>
 {% if invites %}
@@ -44,27 +31,7 @@ It works once, until <time>{{ invite.expires_at.strftime('%Y-%m-%d %H:%M') }}</t
   </tbody>
 </table>
 {% else %}
-<p class="muted">No invite links. Make one below to let someone choose their own password.</p>
+<p class="muted">No invite links. <a href="/users/new">Add a user</a> with one to let them choose their own password.</p>
 {% endif %}
-<form method="post" action="/invites">
-  <fieldset>
-    <legend>Invite a user</legend>
-    <label>Username <input type="text" name="username" required pattern="[a-z0-9][a-z0-9._\-]{0,62}"></label>
-    <label>Expires after <select name="expires_minutes">
-      <option value="60">1 hour</option><option value="1440">1 day</option>
-      <option value="4320" selected>3 days</option><option value="10080">7 days</option></select></label><br>
-    {% for r in roles %}<label><input type="checkbox" name="roles" value="{{ r.name }}"> {{ r.label }}</label>{% endfor %}<br>
-    <button>Make invite link</button> <span class="muted">They choose their own password through the link, which works once.</span>
-  </fieldset>
-</form>
-<form method="post" action="/users">
-  <fieldset>
-    <legend>Add a user</legend>
-    <label>Username <input type="text" name="username" required pattern="[a-z0-9][a-z0-9._\-]{0,62}"></label>
-    <label>One-time password <input type="password" name="password" autocomplete="new-password" minlength="12" required></label><br>
-    {% for r in roles %}<label><input type="checkbox" name="roles" value="{{ r.name }}"> {{ r.label }}</label>{% endfor %}<br>
-    <button>Add user</button> <span class="muted">They choose their own password at first sign-in.</span>
-  </fieldset>
-</form>
 {% endblock %}
 {% block scripts %}{% include "tables.html" %}{% endblock %}

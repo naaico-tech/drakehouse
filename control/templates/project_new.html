@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Add a dbt project{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/projects">dbt projects</a> <span aria-hidden="true">›</span> <span aria-current="page">Add a dbt project</span></nav>
+<h1>Add a dbt project</h1>
+<p class="muted">A Git repository of dbt models, built into its target schema by a dbt runner. It gets its own service account; give that account a role with write on the schema before the first run.</p>
+<form method="post" action="/projects">
+  <fieldset>
+    <legend>Project</legend>
+    <label>Name <input type="text" name="name" required></label>
+    <label>Git URL <input type="text" name="git_url" required size="40"></label>
+    <label>Ref <input type="text" name="git_ref" value="main" required></label>
+    <label>Target schema <input type="text" name="target_schema" required pattern="[a-z_][a-z0-9_]*"></label>
+    <button>Add project</button>
+  </fieldset>
+</form>
+{% endblock %}

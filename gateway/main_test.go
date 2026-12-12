@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"strings"
@@ -102,6 +103,114 @@ func TestPoolSpreads(t *testing.T) {
 	p.setDown(b, true, errors.New("gone"))
 	if s := <-waited; s.srv.uri != codes.Unavailable.String() {
 		t.Fatalf("waiting when the last server left: got %s, want Unavailable", s.srv.uri)
+	}
+}
+
+// Long statements and pinned models together hold one fewer slots than a server has, so a short
+// statement still gets one; a long one waits until another long one is done.
+func TestLongLeaveRoom(t *testing.T) {
+	none := func() (*sql.DB, error) { return nil, nil }
+	srv := &quackServer{uri: "a", slots: 3, open: none}
+	p := newPool([]*quackServer{srv}, time.Second)
+	ctx := context.Background()
+	pin, err := p.acquireFor(ctx, usePin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long, err := p.acquireFor(ctx, useLong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.acquireFor(cctx, useLong); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("a third heavy statement on 3 slots: got %v, want to wait", err)
+	}
+	waited := make(chan *slot)
+	go func() { s, _ := p.acquireFor(ctx, useLong); waited <- s }()
+	for p.mu.Lock(); len(p.waiters) == 0; p.mu.Lock() {
+		p.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	p.mu.Unlock()
+	short, err := p.acquire(ctx) // passes the waiting long statement
+	if err != nil {
+		t.Fatalf("a short statement with a slot left: %v", err)
+	}
+	p.release(short)
+	p.release(long)
+	if s := <-waited; s == nil || !s.long || srv.long != 1 {
+		t.Fatalf("the waiting long statement didn't get the long slot back: %v, long %d", s, srv.long)
+	}
+	p.unpin(pin)
+}
+
+func TestRunsClassify(t *testing.T) {
+	r := runTimes{keyed: keyed[time.Duration]{m: map[[32]byte]time.Duration{}}, limit: time.Second}
+	fast, slow, unseen := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	r.put(fast, 50*time.Millisecond)
+	r.put(slow, 3*time.Second)
+	if r.use(fast) != useShort || r.use(slow) != useLong || r.use(unseen) != useShort {
+		t.Fatal("classified wrong")
+	}
+	r.limit = 0
+	if r.use(slow) != useShort {
+		t.Fatal("limit 0 should make every statement short")
+	}
+}
+
+// With pins and free slots equal, the server whose running statements use less memory wins.
+func TestPoolPrefersLessWorking(t *testing.T) {
+	none := func() (*sql.DB, error) { return nil, nil }
+	a, b := &quackServer{uri: "a", slots: 2, open: none}, &quackServer{uri: "b", slots: 2, open: none}
+	p := newPool([]*quackServer{a, b}, time.Second)
+	a.working, b.working = 900<<20, 100<<20
+	ctx := context.Background()
+	var got []string
+	for range 4 {
+		s, err := p.acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, s.srv.uri)
+	}
+	if strings.Join(got, "") != "baba" {
+		t.Fatalf("placement %v, want b first, then free slots deciding", got)
+	}
+}
+
+// A statement goes to the server that last read its tables while at least half that server's
+// slots are free, then like any other; a server out of rotation is never preferred.
+func TestPoolWarm(t *testing.T) {
+	none := func() (*sql.DB, error) { return nil, nil }
+	a, b := &quackServer{uri: "a", slots: 4, open: none}, &quackServer{uri: "b", slots: 4, open: none}
+	p := newPool([]*quackServer{a, b}, time.Second)
+	ctx := context.Background()
+	var got []string
+	for range 4 {
+		s, err := p.acquireNear(ctx, useShort, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, s.srv.uri)
+	}
+	if strings.Join(got, "") != "bbba" {
+		t.Fatalf("placement %v, want b while half free, then a", got)
+	}
+	p.setDown(b, true, errors.New("gone"))
+	if s, _ := p.acquireNear(ctx, useShort, b); s == nil || s.srv != a {
+		t.Fatal("a server out of rotation was preferred")
+	}
+
+	// Warmth is per table, so another statement over the same table finds the same server.
+	clear(checks.m)
+	t.Cleanup(func() { clear(checks.m); clear(warm.m) })
+	q1, q2, q3 := sha256.Sum256([]byte("one")), sha256.Sum256([]byte("two")), sha256.Sum256([]byte("three"))
+	checks.put(q1, checked{1, [][]string{{"lake", "sales", "orders"}}})
+	checks.put(q2, checked{1, [][]string{{"lake", "crm", "regions"}, {"lake", "sales", "orders"}}})
+	ranOn(q1, b)
+	if warmFor(q2) != b || warmFor(q3) != nil {
+		t.Fatal("warmth didn't follow the table")
 	}
 }
 

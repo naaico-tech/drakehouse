@@ -5,17 +5,18 @@
 <p class="muted">Read-only: these come from the services' images and environment. Change them in the deployment.</p>
 {% for e in errors %}<p class="error" role="alert">{{ e }}</p>{% endfor %}
 <h2>Versions</h2>
+{% if quack.version or workers %}
 <table>
   <tr><th>Service</th><th>DuckDB</th><th>dbt-core</th><th>dbt-duckdb</th><th>Started (UTC)</th></tr>
-  {% if quack.version %}<tr><td>Quack server</td><td>{{ quack.version[0].v }}</td><td></td><td></td><td></td></tr>{% endif %}
+  {% if quack.version %}<tr><td>Worker <span class="muted">Quack server</span></td><td>{{ quack.version[0].v }}</td><td></td><td></td><td></td></tr>{% endif %}
   {% for w in workers %}
-  <tr><td>dbt worker <span class="muted">{{ w.worker }}</span></td><td>{{ w.versions['duckdb'] }}</td>
+  <tr><td>dbt runner <span class="muted">{{ w.worker }}</span></td><td>{{ w.versions['duckdb'] }}</td>
       <td>{{ w.versions['dbt-core'] }}</td><td>{{ w.versions['dbt-duckdb'] }}</td><td><time>{{ w.started_at.strftime('%Y-%m-%d %H:%M') }}</time></td></tr>
-  {% else %}
-  <tr><td colspan="5" class="muted">No worker has started. Projects can be added and runs queued, but nothing runs them until one does.</td></tr>
   {% endfor %}
 </table>
-<h2>Quack server extensions</h2>
+{% endif %}
+{% if not workers %}<p class="muted">No dbt runner has started. Projects can be added and runs queued, but nothing runs them until one does.</p>{% endif %}
+<h2>Worker extensions</h2>
 <p class="muted">Only extensions installed in the image can load: installing and auto-loading are off, and the configuration is locked.</p>
 <table>
   <tr><th>Extension</th><th>Version</th><th>Loaded</th></tr>

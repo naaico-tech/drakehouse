@@ -55,6 +55,10 @@ def git(repo, *args):
 base = Path(tempfile.mkdtemp())
 repo = base / "shop"
 shutil.copytree("/examples/shop", repo)
+# A table with a DuckLake layout, as a large model would set it (see "Partitioning and sort order" in docs/dbt.md).
+(repo / "models" / "orders_by_date.sql").write_text(
+    "{{ config(materialized='table', partitioned_by='year(ordered_at)', sorted_by='ordered_at') }}\n"
+    "select * from {{ ref('stg_orders') }}\n")
 git(repo, "init", "-q", "-b", "main")
 git(repo, "add", "-A")
 git(repo, "commit", "-qm", "sample")
@@ -181,6 +185,11 @@ if access:
           any("smoke_hooked_smoke_hook" in q for q, _ in logged("smoke-hook", True, started)), started)
     check("the good run's statements went through the gateway as its service account",
           len(logged("smoke-shop", False, rows[runs["smoke-shop"]][4])) > 10)
+    alters = [(q, e) for q, e in logged("smoke-shop", False, rows[runs["smoke-shop"]][4])
+              if re.search(r"set (partitioned|sorted) by", q, re.I)]
+    check("orders_by_date's partitioned_by and sorted_by ran through the gateway",
+          {m.group(1).lower() for q, e in alters if not e for m in [re.search(r"set (partitioned|sorted) by", q, re.I)]}
+          == {"partitioned", "sorted"}, alters)
     left = conn.execute("SELECT name FROM control.api_tokens WHERE name = ANY (%s)",
                         [[f"worker run {r}" for r in runs.values()]]).fetchall()
     check("each run's token is gone once the run ends", not left, left)
@@ -292,7 +301,7 @@ claimed = wait([term], until=("running", "success", "failed"), timeout=60)[term]
 # Its run's heartbeat loses its connection (as when PostgreSQL restarts): it reconnects and goes on.
 time.sleep(2)
 cut = conn.execute("SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)), now() FROM pg_stat_activity "
-                   "WHERE application_name = %s", [f"drakehouse-heartbeat {me}"]).fetchone()
+                   "WHERE application_name = %s", [f"limnos-heartbeat {me}"]).fetchone()
 deadline = time.time() + 20
 while (beat := conn.execute("SELECT heartbeat_at FROM control.runs WHERE id = %s", [term]).fetchone()[0]) <= cut[1] \
         and time.time() < deadline:

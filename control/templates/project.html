@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}{{ project.name }}{% endblock %}
+{% block main %}
+{% import "macros.html" as ui %}
+{% set p = project %}
+{% set base = '/projects/' ~ p.id %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/projects">dbt projects</a> <span aria-hidden="true">›</span> <span aria-current="page">{{ p.name }}</span></nav>
+<div class="page-head"><h1>{{ p.name }}
+  {% if p.last_run %}<a class="badge {{ p.last_run.status }}" href="/runs/{{ p.last_run.id }}">last run {{ p.last_run.status }}</a>{% endif %}</h1>
+  {% if 'runs.trigger' in me.perms %}<form method="post" action="{{ base }}/run"><button class="primary">Run now</button></form>{% endif %}</div>
+<p class="muted"><code>{{ p.git_url }}</code> at <code>{{ p.git_ref }}</code>, building the lake schema
+  <a href="/data/lake"><code>{{ p.target_schema }}</code></a> as {{ p.service_account }}.
+  {% if 'audit.view' in me.perms %}<a href="/audit?target={{ p.name | urlencode }}">Its audit log</a>.{% endif %}</p>
+{% set items = [('runs', base, 'Runs'), ('schedule', base ~ '?tab=schedule', 'Schedule'), ('lineage', base ~ '?tab=lineage', 'Lineage'),
+                ('settings', base ~ '?tab=settings', 'Settings and webhook')] %}
+{% if 'users.manage' in me.perms %}{% set items = items + [('tokens', base ~ '?tab=tokens', 'CI tokens')] %}{% endif %}
+{{ ui.tabs(items, tab) }}
+
+{% if tab == 'runs' %}
+{% if matrix.rows %}
+<h2>The last {{ matrix.runs | length }} runs, by model and test</h2>
+<p class="muted">Oldest on the left. A row with red in it fails now and then; grey means skipped, and a blank that the run
+  didn't have it. Each square opens its run.</p>
+<div class="scroll"><table class="matrix">
+  <thead><tr><th scope="col">Model or test</th>{% for r in matrix.runs %}<th scope="col"><a href="/runs/{{ r.id }}" class="{{ r.status }}">#{{ r.id }}</a></th>{% endfor %}</tr></thead>
+  <tbody>{% for row in matrix.rows %}
+  <tr><th scope="row" title="{{ row.uid }}"><code>{{ row.name }}</code> <span class="muted">{{ row.kind }}</span></th>
+    {% for c in row.cells %}{% set r = matrix.runs[loop.index0] %}
+    <td>{% if c %}<a href="/runs/{{ r.id }}" class="cell" data-status="{{ c }}" title="#{{ r.id }}: {{ c }}"><span class="visually-hidden">{{ c }}</span></a>{% endif %}</td>
+    {% endfor %}</tr>
+  {% endfor %}</tbody>
+</table></div>
+{% endif %}
+<h2>Runs</h2>
+{% if runs %}
+<table data-table>
+  <thead><tr><th>Run</th><th data-dh-filter>Status</th><th>Queued (UTC)</th><th>Finished (UTC)</th><th data-dh-filter>Started by</th></tr></thead>
+  <tbody>{% for r in runs %}
+  <tr><td><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td><td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
+    <td><time>{{ r.queued_at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td>
+    <td>{% if r.finished_at %}<time>{{ r.finished_at.strftime('%Y-%m-%d %H:%M:%S') }}</time>{% endif %}</td><td>{{ r.requested_by }}</td></tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}
+<p class="muted">No runs yet.{% if 'runs.trigger' in me.perms %} Run now builds the project from its Git repository.{% endif %}</p>
+{% endif %}
+
+{% elif tab == 'schedule' %}
+<p class="muted">Cron expressions in UTC: minute hour day month weekday. Each queues a run when it comes round.</p>
+{% if schedules %}
+<table>
+  <thead><tr><th>Cron</th><th>Next run (UTC)</th><th></th></tr></thead>
+  <tbody>{% for s in schedules %}
+  <tr><td><code>{{ s.cron }}</code></td><td><time>{{ s.next_run_at.strftime('%Y-%m-%d %H:%M') }}</time></td>
+    <td>{% if 'projects.manage' in me.perms %}<form method="post" action="/schedules/{{ s.id }}/delete"><button data-confirm="Delete the schedule {{ s.cron }} of {{ p.name }}? It stops queueing runs.">Delete</button></form>{% endif %}</td></tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}<p class="muted">No schedules: the project runs only when started by hand or by a webhook.</p>{% endif %}
+{% if 'projects.manage' in me.perms %}
+<form method="post" action="/schedules" class="filters">
+  <input type="hidden" name="project_id" value="{{ p.id }}">
+  <label>Cron <input type="text" name="cron" placeholder="0 2 * * *" required></label>
+  <button>Add schedule</button>
+</form>
+{% endif %}
+
+{% elif tab == 'lineage' %}
+{% if not visible %}
+<p class="muted">Lineage comes from the project's manifest, which shows its SQL: it needs a read grant on the schema {{ p.target_schema }}.</p>
+{% elif lineage %}
+<p class="muted">From <a href="/runs/{{ lineage_run }}">run #{{ lineage_run }}</a>, the latest with a manifest, coloured by its
+  results. Tables and views link to their page in the Data explorer.</p>
+{{ ui.lineage(lineage) }}
+{% elif lineage_error %}<p class="muted">The lineage couldn't be drawn from run #{{ lineage_run }}'s manifest.json: {{ lineage_error }}</p>
+{% else %}<p class="muted">No run has kept a manifest yet: a run that gets as far as parsing the project does.</p>{% endif %}
+
+{% elif tab == 'settings' %}
+{% if webhook %}
+<p><strong>Copy the secret now: it won't be shown again.</strong></p>
+<p>In GitHub: Settings → Webhooks → Add webhook, payload URL <code>{{ webhook.url }}</code>, content type
+<code>application/json</code>, this secret, just the push event. In GitLab: Settings → Webhooks, the same URL,
+this secret as the secret token, push events.</p>
+<div class="copy"><pre class="secret">{{ webhook.secret }}</pre></div>
+{% endif %}
+<dl class="facts">
+  <dt>Kind</dt><dd>{{ p.kind }}</dd>
+  <dt>Git repository</dt><dd><code>{{ p.git_url }}</code></dd>
+  <dt>Branch or tag</dt><dd><code>{{ p.git_ref }}</code></dd>
+  <dt>Target schema</dt><dd><code>{{ p.target_schema }}</code></dd>
+  <dt>Runs as</dt><dd>{% if 'users.manage' in me.perms and p.service_user_id %}<a href="/users/{{ p.service_user_id }}">{{ p.service_account }}</a>{% else %}{{ p.service_account }}{% endif %}</dd>
+  <dt>Webhook</dt><dd>{{ 'on' if p.webhook else 'off' }}</dd>
+  <dt>Added (UTC)</dt><dd><time>{{ p.created_at.strftime('%Y-%m-%d %H:%M') }}</time></dd>
+</dl>
+<p class="muted">A run starts only if the service account's roles grant write on every schema and table the project builds.
+With a webhook, a push to <code>{{ p.git_ref }}</code> queues a run; pushes to other branches are ignored.</p>
+{% if 'projects.manage' in me.perms %}
+<form method="post" action="{{ base }}/webhook-secret"><button{% if p.webhook %} data-confirm="Replace the webhook secret of {{ p.name }}? Pushes are refused until the Git host has the new one."{% endif %}>{{ 'New webhook secret' if p.webhook else 'Set up a webhook' }}</button></form>
+{% endif %}
+
+{% elif tab == 'tokens' %}
+{% if new_token %}
+<p><strong>The new CI token “{{ new_token.name }}”. Copy it now: it won't be shown again.</strong></p>
+<div class="copy"><pre class="secret">{{ new_token.token }}</pre></div>
+{% if new_token.expires_at %}<p>It expires at <time>{{ new_token.expires_at.strftime('%Y-%m-%d %H:%M') }}</time> UTC.</p>{% endif %}
+{% endif %}
+<p class="muted">A CI token lets CI queue a run of this project and read its runs, with
+<code>Authorization: Bearer &lt;token&gt;</code>, if {{ p.service_account }}'s roles allow it. It also works with the
+coordinator, for dbt run from outside with dbt-limnos, if those roles include Run SQL.</p>
+{% if tokens %}
+<table>
+  <thead><tr><th>Name</th><th>Ends with</th><th>Made (UTC)</th><th>Expires (UTC)</th><th>Last used (UTC)</th><th></th></tr></thead>
+  <tbody>{% for t in tokens %}
+  <tr><td>{{ t.name }}</td><td><code>…{{ t.hint }}</code></td><td><time>{{ t.created_at.strftime('%Y-%m-%d %H:%M') }}</time></td>
+    <td>{% if t.expires_at %}<time>{{ t.expires_at.strftime('%Y-%m-%d %H:%M') }}</time>{% if t.expired %} <span class="muted">expired</span>{% endif %}{% else %}never{% endif %}</td>
+    <td>{% if t.last_used_at %}<time>{{ t.last_used_at.strftime('%Y-%m-%d %H:%M') }}</time>{% else %}<span class="muted">never</span>{% endif %}</td>
+    <td><form method="post" action="/tokens/{{ t.id }}/revoke"><button data-confirm="Revoke the CI token {{ t.name }}? CI using it stops working.">Revoke</button></form></td></tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}<p class="muted">No CI tokens.</p>{% endif %}
+<form method="post" action="{{ base }}/tokens"><input type="hidden" name="name" value="ci">
+  <input type="hidden" name="expires_minutes" value="129600"><button>New CI token (90 days)</button></form>
+{% endif %}
+{% endblock %}
+{% block scripts %}{% include "tables.html" %}{% endblock %}

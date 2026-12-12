@@ -45,7 +45,7 @@ func lines(rec arrow.RecordBatch) []string {
 func TestBrowse(t *testing.T) {
 	db := openDuckDB(t)
 	for _, q := range []string{
-		"ATTACH ':memory:' AS lake",
+		"ATTACH ':memory:' AS lake", "CREATE MACRO lake.current_snapshot() AS TABLE SELECT 1::UBIGINT AS id",
 		"CREATE SCHEMA lake.sales", "CREATE SCHEMA lake.crm", "CREATE SCHEMA lake.secret",
 		"CREATE TABLE lake.sales.orders (id INT, amount DECIMAL(18, 3))",
 		"CREATE VIEW lake.sales.big AS SELECT * FROM lake.sales.orders WHERE amount > 100",

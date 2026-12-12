@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Add a schedule{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/projects">dbt projects</a> <span aria-hidden="true">›</span> <span aria-current="page">Add a schedule</span></nav>
+<h1>Add a schedule</h1>
+<p class="muted">Cron expressions in UTC: minute hour day month weekday.</p>
+{% if projects %}
+<form method="post" action="/schedules">
+  <fieldset>
+    <legend>Schedule</legend>
+    <label>Project <select name="project_id">{% for p in projects %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}</select></label>
+    <label>Cron <input type="text" name="cron" placeholder="0 2 * * *" required></label>
+    <button>Add schedule</button>
+  </fieldset>
+</form>
+{% else %}
+<p class="muted">No projects yet. <a href="/projects/new">Add a dbt project</a> first.</p>
+{% endif %}
+{% endblock %}

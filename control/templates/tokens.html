@@ -1,27 +1,16 @@
 {% extends "base.html" %}
-{% block title %}SQL tokens{% endblock %}
+{% block title %}Tokens{% endblock %}
 {% block main %}
-<h1>SQL tokens</h1>
+{% import "macros.html" as ui %}
+{{ ui.head('Tokens', '/tokens/new' if 'sql.run' in me.perms, 'Create token') }}
 {% if new_token %}
 <p><strong>Your new token “{{ new_token.name }}”. Copy it now: it won't be shown again.</strong></p>
 <div class="copy"><pre class="secret">{{ new_token.token }}</pre></div>
 {% if new_token.expires_at %}<p>It expires at <time>{{ new_token.expires_at.strftime('%Y-%m-%d %H:%M') }}</time> UTC.</p>{% endif %}
 {% endif %}
-<p>SQL clients connect to the gateway with a personal token, sent as <code>Authorization: Bearer &lt;token&gt;</code>.
+<p>SQL clients connect to the coordinator with a personal token, sent as <code>Authorization: Bearer &lt;token&gt;</code>.
 It can read and write what your roles grant, and stops working when it expires or within about 30 seconds of being
 revoked. Last use is recorded about once a minute. <a href="/connect">Connect</a> shows how to set up a client.</p>
-{% if 'sql.run' in me.perms %}
-<form method="post" action="/tokens">
-  <fieldset>
-    <legend>Create a token</legend>
-    <label>Name <input type="text" name="name" required maxlength="100" placeholder="laptop"></label>
-    <label>Expires after <select name="expires_minutes">
-      <option value="">never</option><option value="1440">1 day</option><option value="10080">7 days</option>
-      <option value="43200">30 days</option><option value="129600" selected>90 days</option><option value="527040">366 days</option></select></label>
-    <button>Create token</button>
-  </fieldset>
-</form>
-{% endif %}
 {% if tokens %}
 <table data-table>
   <thead><tr>{% if 'users.manage' in me.perms %}<th data-dh-filter>User</th>{% endif %}<th>Name</th><th>Starts with</th><th>Created (UTC)</th><th>Expires (UTC)</th><th>Last used (UTC)</th><th data-orderable="false"></th></tr></thead>
@@ -36,7 +25,7 @@ revoked. Last use is recorded about once a minute. <a href="/connect">Connect</a
   </tbody>
 </table>
 {% else %}
-<p class="muted">No tokens yet.{% if 'sql.run' in me.perms %} Create one above for each SQL client.{% endif %}</p>
+<p class="muted">No tokens yet.{% if 'sql.run' in me.perms %} <a href="/tokens/new">Create one</a> for each SQL client.{% endif %}</p>
 {% endif %}
 {% endblock %}
 {% block scripts %}{% include "tables.html" %}{% endblock %}

@@ -1,0 +1,163 @@
+{{- $name := include "limnos.quackService" . -}}
+# Headless Service for every pool's Quack servers: gives each pod a stable DNS name under one
+# domain (which the TLS certificate covers) for its gateways to attach to.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "limnos.labels" (list . "quack") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "limnos.selectorLabels" (list . "quack") | nindent 4 }}
+  ports:
+    - name: quack
+      port: 9494
+      targetPort: quack
+{{- range $pool := include "limnos.pools" . | fromYamlArray }}
+{{- with $ }}
+---
+# Quack servers of the {{ $pool.name }} pool.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $pool.quack }}
+  labels:
+    {{- include "limnos.labels" (list . "quack") | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  {{- if not .Values.quack.autoscaling.enabled }}
+  replicas: {{ $pool.replicas }}
+  {{- end }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "limnos.poolSelectorLabels" (list . "quack" $pool.name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "limnos.selectorLabels" (list . "quack") | nindent 8 }}
+        limnos.io/pool: {{ $pool.name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "limnos.podSecurityContext" . | nindent 8 }}
+        fsGroup: 10001 # lets the server read its key from the 0440 Secret volume
+      # On SIGTERM a server finishes its running statements, up to 5 s before this ends (see server.py).
+      terminationGracePeriodSeconds: {{ .Values.quack.terminationGracePeriodSeconds }}
+      # server.py exits if the catalog is unreachable.
+      initContainers:
+        {{- include "limnos.waitForPostgresql" . | nindent 8 }}
+      containers:
+        - name: quack
+          image: "{{ .Values.quack.image.repository }}:{{ .Values.quack.image.tag }}"
+          imagePullPolicy: {{ .Values.quack.image.pullPolicy }}
+          securityContext:
+            {{- include "limnos.securityContext" . | nindent 12 }}
+          env:
+            {{- include "limnos.lakeEnv" . | nindent 12 }}
+            - name: QUACK_TOKEN
+              {{- include "limnos.secretEnv" (list . "quack-token") | nindent 14 }}
+            - name: QUACK_DRAIN_SECONDS
+              value: {{ max 1 (sub (int .Values.quack.terminationGracePeriodSeconds) 5) | quote }}
+            - name: CONNECTOR_KEY
+              {{- include "limnos.secretEnv" (list . "connector-key") | nindent 14 }}
+            {{- /* Each setting: the pool's own, else from the pool's resources, else the global one, else from the
+                 global resources. Without a limit, MEMORY_LIMIT and THREADS are left to server.py and DuckDB. */}}
+            {{- $own := $pool.resources }}
+            {{- $res := $own | default .Values.quack.resources | default dict }}
+            {{- $memCap := dig "limits" "memory" "" $res }}
+            {{- $cpuCap := dig "limits" "cpu" "" $res }}
+            {{- $mem := $pool.memoryLimit }}
+            {{- if and (not $mem) $own $memCap }}{{ $mem = include "limnos.memoryLimit" $memCap }}{{ end }}
+            {{- if not $mem }}{{ $mem = .Values.quack.memoryLimit }}{{ end }}
+            {{- if and (not $mem) $memCap }}{{ $mem = include "limnos.memoryLimit" $memCap }}{{ end }}
+            {{- $threads := $pool.threads }}
+            {{- if and (not $threads) $own $cpuCap }}{{ $threads = include "limnos.cpuThreads" $cpuCap }}{{ end }}
+            {{- if not $threads }}{{ $threads = .Values.quack.threads }}{{ end }}
+            {{- if and (not $threads) $cpuCap }}{{ $threads = include "limnos.cpuThreads" $cpuCap }}{{ end }}
+            {{- if eq (toString .Values.quack.spill.medium) "Memory" }}
+            {{- /* A spill in memory counts against the container's limit, next to DuckDB's own memory. */}}
+            {{- if not (and $mem $memCap) }}
+            {{- fail (printf "quack.spill.medium Memory needs resources.limits.memory in pool %s" $pool.name) }}
+            {{- end }}
+            {{- if gt (add (include "limnos.bytes" .Values.quack.spill.sizeLimit | int64) (include "limnos.bytes" $mem | int64)) (include "limnos.bytes" $memCap | int64) }}
+            {{- fail (printf "pool %s: quack.spill.sizeLimit %v plus memory limit %v is more than resources.limits.memory %v, so spilling to memory could get the pod OOM-killed: lower memoryLimit or spill.sizeLimit" $pool.name .Values.quack.spill.sizeLimit $mem $memCap) }}
+            {{- end }}
+            {{- end }}
+            {{- with $mem }}
+            - name: MEMORY_LIMIT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $threads }}
+            - name: THREADS
+              value: {{ . | quote }}
+            {{- end }}
+            - name: MAX_TEMP_DIRECTORY_SIZE
+              value: {{ printf "%dMiB" (div (mul (include "limnos.bytes" .Values.quack.spill.sizeLimit | int64) 9) 10485760) | quote }}
+            - name: HTTP_METADATA_CACHE
+              value: {{ .Values.quack.caches.httpMetadata | quote }}
+            - name: PARQUET_METADATA_CACHE
+              value: {{ .Values.quack.caches.parquetMetadata | quote }}
+            - name: EXTERNAL_FILE_CACHE
+              value: {{ .Values.quack.caches.externalFile | quote }}
+            - name: QUACK_LISTEN
+              value: quack:0.0.0.0:9494
+            - name: QUACK_TLS_CERT
+              value: /tls/tls.crt
+            - name: QUACK_TLS_KEY
+              value: /tls/tls.key
+            # smoke_test.py connects to its own pod the same way the gateway does.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: QUACK_URI
+              value: quack:$(POD_NAME).{{ include "limnos.quackDomain" . }}:9494
+            - name: QUACK_CA_FILE
+              value: /tls/ca.crt
+          ports:
+            - name: quack
+              containerPort: 9494
+          # Same check as Compose: server.py touches /tmp/ready once it serves and is locked down.
+          readinessProbe:
+            exec:
+              command: [test, -f, /tmp/ready]
+            periodSeconds: 2
+            failureThreshold: 3
+          resources:
+            {{- toYaml ($pool.resources | default .Values.quack.resources) | nindent 12 }}
+          volumeMounts:
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: spill
+              mountPath: /tmp/spill
+      volumes:
+        - name: spill
+          emptyDir:
+            sizeLimit: {{ .Values.quack.spill.sizeLimit }}
+            {{- with .Values.quack.spill.medium }}
+            medium: {{ . }}
+            {{- end }}
+        - name: tls
+          secret:
+            secretName: {{ include "limnos.quackTlsSecret" . }}
+            defaultMode: 0440
+---
+# A drain takes the pool's Quack servers one at a time: the dbt models pinned to a server fail when
+# it stops (for `dbt retry`), and the others keep serving meanwhile.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $pool.quack }}
+  labels:
+    {{- include "limnos.labels" (list . "quack") | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "limnos.poolSelectorLabels" (list . "quack" $pool.name) | nindent 6 }}
+{{- end }}
+{{- end }}

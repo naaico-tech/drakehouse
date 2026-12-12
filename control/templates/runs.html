@@ -4,7 +4,7 @@
 <h1>Runs</h1>
 {% if runs %}
 <table data-table>
-  <thead><tr><th>Run</th><th data-dh-filter>Project</th><th data-dh-filter>Status</th><th>Requested by</th><th>Queued (UTC)</th><th>Finished</th></tr></thead>
+  <thead><tr><th>Run</th><th data-dh-filter>Project</th><th data-dh-filter>Status</th><th>Requested by</th><th>Queued (UTC)</th><th>Finished (UTC)</th></tr></thead>
   <tbody>
   {% for r in runs %}
   <tr><td><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td><td>{{ r.project }}</td><td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
@@ -14,7 +14,7 @@
   </tbody>
 </table>
 {% else %}
-<p class="muted">No runs yet. Start one with Run now on the <a href="/projects">Projects</a> page.</p>
+<p class="muted">No runs yet. Start one with Run now on the <a href="/projects">dbt projects</a> page.</p>
 {% endif %}
 {% endblock %}
 {% block scripts %}{% include "tables.html" %}{% endblock %}

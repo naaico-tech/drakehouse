@@ -1,50 +1,21 @@
 {% extends "base.html" %}
 {% block title %}Roles{% endblock %}
 {% block main %}
-<h1>Roles</h1>
+{% import "macros.html" as ui %}
+{{ ui.head('Roles', '/roles/new', 'Add role') }}
 <p class="muted">Roles only add access. A role's data grants let its users read, or read and write, a lake schema
-or one table in it, through the gateway. Platform admins can read and write everything.</p>
-<table>
-  <tr><th>Role</th><th>Platform permissions</th><th>Data grants</th></tr>
-  {% for r in roles %}
-  <tr>
-    <td>{{ r.label }}<br><code class="muted">{{ r.name }}</code>{% if r.builtin %} <span class="muted">built-in</span>{% endif %}</td>
-    <td>
-      {% if r.builtin %}
-        {% for p in r.permissions %}{{ PERMISSIONS[p] }}<br>{% else %}<span class="muted">none</span>{% endfor %}
-      {% else %}
-      <form method="post" action="/roles/{{ r.name }}/permissions">
-        {% for key, text in PERMISSIONS.items() if key != 'platform.admin' %}
-        <label><input type="checkbox" name="permissions" value="{{ key }}" {{ 'checked' if key in r.permissions }}> {{ text }}</label><br>
-        {% endfor %}
-        <button>Save permissions</button>
-      </form>
-      <form method="post" action="/roles/{{ r.name }}/delete"><button data-confirm="Delete the role {{ r.label }}? Its users lose what it grants.">Delete role</button></form>
-      {% endif %}
-    </td>
-    <td>
-      {% for g in r.grants %}
-      <form class="inline" method="post" action="/grants/{{ g.id }}/delete">
-        {{ g.privilege }} <code>{{ g.schema_name }}{% if g.table_name %}.{{ g.table_name }}{% else %}.*{% endif %}</code>
-        <button>Remove</button></form><br>
-      {% else %}<span class="muted">none</span><br>{% endfor %}
-      <form method="post" action="/roles/{{ r.name }}/grants">
-        <select name="privilege" aria-label="Privilege"><option>read</option><option>write</option></select>
-        <input type="text" name="schema" placeholder="schema" required size="12" aria-label="Schema">
-        <input type="text" name="table" placeholder="table (all if empty)" size="16" aria-label="Table">
-        <button>Add grant</button>
-      </form>
-    </td>
-  </tr>
-  {% endfor %}
+or one table in it, through the coordinator, or read a source's whole catalog. Platform admins can read and
+write everything.</p>
+<table data-table>
+  <thead><tr><th>Role</th><th>Name</th><th data-dh-filter>Kind</th><th>Platform permissions</th><th>Data grants</th></tr></thead>
+  <tbody>{% for r in roles %}
+  <tr><td><a href="/roles/{{ r.name }}">{{ r.label }}</a></td><td><code>{{ r.name }}</code></td><td>{{ 'built-in' if r.builtin else 'custom' }}</td>
+    <td>{% for p in r.permissions %}{{ PERMISSIONS[p] }}{{ ', ' if not loop.last }}{% else %}<span class="muted">none</span>{% endfor %}</td>
+    <td>{% for g in r.grants %}{{ g.privilege }} <code>{{ g.schema_name }}.{{ g.table_name or '*' }}</code>{{ ', ' if not loop.last or r.sources }}{% endfor %}
+        {%- for c in r.sources %}read <code>{{ c }}</code>{{ ', ' if not loop.last }}{% endfor %}
+        {%- if not r.grants and not r.sources %}<span class="muted">none</span>{% endif %}</td></tr>
+  {% endfor %}</tbody>
 </table>
-<form method="post" action="/roles">
-  <fieldset>
-    <legend>Add a role</legend>
-    <label>Name <input type="text" name="name" required pattern="[a-z][a-z0-9_]{0,62}" placeholder="sales_reader"></label>
-    <label>Label <input type="text" name="label" required placeholder="Sales reader"></label><br>
-    {% for key, text in PERMISSIONS.items() if key != 'platform.admin' %}<label><input type="checkbox" name="permissions" value="{{ key }}"> {{ text }}</label>{% endfor %}<br>
-    <button>Add role</button> <span class="muted">Add data grants once it exists.</span>
-  </fieldset>
-</form>
+<p class="muted">Open a role to change it and to see which lake tables it can read.</p>
 {% endblock %}
+{% block scripts %}{% include "tables.html" %}{% endblock %}

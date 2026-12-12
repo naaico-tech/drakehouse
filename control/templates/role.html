@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}{{ role.label }}{% endblock %}
+{% block main %}
+{% set r = role %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/roles">Roles</a> <span aria-hidden="true">›</span> <span aria-current="page">{{ r.label }}</span></nav>
+<div class="page-head"><h1>{{ r.label }} <code class="muted">{{ r.name }}</code>{% if r.builtin %} <span class="muted">built-in</span>{% endif %}</h1>
+  {% if not r.builtin %}<form method="post" action="/roles/{{ r.name }}/delete"><button data-confirm="Delete the role {{ r.label }}? Its {{ members | length }} user(s) lose what it grants.">Delete role</button></form>{% endif %}</div>
+
+<h2>Platform permissions</h2>
+{% if r.builtin %}
+<p>{% for p in r.permissions %}{{ PERMISSIONS[p] }}{{ ', ' if not loop.last }}{% else %}<span class="muted">none</span>{% endfor %}</p>
+<p class="muted">A built-in role's permissions can't be changed; it can be given data grants.</p>
+{% else %}
+<form method="post" action="/roles/{{ r.name }}/permissions">
+  <fieldset><legend class="visually-hidden">Permissions of {{ r.label }}</legend>
+  {% for key, text in PERMISSIONS.items() if key != 'platform.admin' %}
+  <label><input type="checkbox" name="permissions" value="{{ key }}" {{ 'checked' if key in r.permissions }}> {{ text }}</label><br>
+  {% endfor %}</fieldset>
+  <button class="primary">Save permissions</button>
+</form>
+{% endif %}
+
+<h2>Data grants</h2>
+{% if grants or sources %}
+<table>
+  <thead><tr><th>Privilege</th><th>On</th><th></th></tr></thead>
+  <tbody>
+  {% for g in grants %}
+  <tr><td>{{ 'read and write' if g.privilege == 'write' else 'read' }}</td><td><code>lake.{{ g.schema_name }}.{{ g.table_name or '*' }}</code></td>
+    <td><form method="post" action="/grants/{{ g.id }}/delete"><button data-confirm="Remove {{ g.privilege }} on {{ g.schema_name }}.{{ g.table_name or '*' }} from {{ r.label }}?">Remove</button></form></td></tr>
+  {% endfor %}
+  {% for c in sources %}
+  <tr><td>read</td><td><a href="/data/{{ c }}"><code>{{ c }}</code></a> <span class="muted">source</span></td>
+    <td><form method="post" action="/roles/{{ r.name }}/connector-grants/{{ c }}/delete"><button data-confirm="Stop {{ r.label }} reading the source {{ c }}?">Remove</button></form></td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted">None: the role gives no access to data.</p>{% endif %}
+<form method="post" action="/roles/{{ r.name }}/grants" class="filters">
+  <label>Privilege <select name="privilege"><option value="read">read</option><option value="write">read and write</option></select></label>
+  <label>Schema <input type="text" name="schema" required size="14"></label>
+  <label>Table <input type="text" name="table" size="16" placeholder="all if empty"></label>
+  <button>Add grant</button>
+</form>
+{% if connectors %}
+<form method="post" action="/roles/{{ r.name }}/connector-grants" class="filters">
+  <label>Source <select name="connector">{% for c in connectors %}<option>{{ c }}</option>{% endfor %}</select></label>
+  <button>Let it read the source</button>
+</form>
+{% endif %}
+
+<h2>What it can read in the lake</h2>
+{% if r.name == 'platform_admin' %}
+<p class="muted">Everything: platform admins skip grant checks.</p>
+{% elif reads_error %}
+<p class="muted">The lake's tables couldn't be listed: {{ reads_error }}</p>
+{% elif reads %}
+<table data-table>
+  <thead><tr><th>Table or view</th><th data-dh-filter>Schema</th><th data-dh-filter>Can</th></tr></thead>
+  <tbody>{% for t in reads %}
+  <tr><td><a href="/data/lake/{{ t.schema_name | urlencode }}/{{ t.table_name | urlencode }}">{{ t.table_name }}</a>{% if t.kind == 'view' %} <span class="muted">view</span>{% endif %}</td>
+    <td>{{ t.schema_name }}</td><td>{{ 'read and write' if t.privilege == 'write' else 'read' }}</td></tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}<p class="muted">Nothing in the lake today.</p>{% endif %}
+{% if unmatched and r.name != 'platform_admin' %}
+<p class="warning">{% for g in unmatched %}<code>{{ g.schema_name }}.{{ g.table_name or '*' }}</code>{{ ', ' if not loop.last }}{% endfor %}
+  {{ 'matches' if unmatched | length == 1 else 'match' }} no lake table yet. That's expected for a schema a dbt project hasn't built;
+  otherwise check the spelling.</p>
+{% endif %}
+
+<h2>Users with this role</h2>
+{% if members %}
+<p>{% for m in members %}<a href="/users/{{ m.id }}">{{ m.username }}</a>{% if m.kind == 'service' %} <span class="muted">service account</span>{% endif %}{% if m.disabled %} <span class="muted">disabled</span>{% endif %}{{ ', ' if not loop.last }}{% endfor %}</p>
+{% else %}<p class="muted">Nobody yet. Give it to someone on their user page.</p>{% endif %}
+{% if 'audit.view' in me.perms %}<p class="muted"><a href="/audit?target={{ r.name | urlencode }}">Its audit log</a></p>{% endif %}
+{% endblock %}
+{% block scripts %}{% include "tables.html" %}{% endblock %}

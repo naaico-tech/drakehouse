@@ -24,6 +24,8 @@ func TestMetrics(t *testing.T) {
 	m.waited(0)
 	m.waited(2 * time.Second)
 	m.queued(1)
+	m.stage("check", 3*time.Millisecond)
+	m.stage("statement", 2*time.Second)
 
 	none := func() (*sql.DB, error) { return nil, nil }
 	p := newPool([]*quackServer{{uri: "quack:q-0:9494", slots: 2, open: none}, {uri: "quack:q-1:9494", slots: 2, open: none}}, time.Second)
@@ -31,30 +33,47 @@ func TestMetrics(t *testing.T) {
 		p.acquire(context.Background())
 	}
 	p.setDown(p.servers[1], true, nil) // its busy slot no longer counts
+	p.servers[0].figures = map[string]any{"memory_bytes": int64(1024), "working_bytes": int64(512), "spill_bytes": int64(0), "threads": int64(4)}
+	p.servers[1].figures = map[string]any{"error": "unreachable"} // no figures, no lines
 	var out strings.Builder
 	m.write(&out, p)
 	for _, want := range []string{
-		`drakehouse_gateway_calls_total{method="GetFlightInfo",code="OK"} 2`,
-		`drakehouse_gateway_calls_total{method="GetFlightInfo",code="Unauthenticated"} 1`,
-		`drakehouse_gateway_calls_total{method="DoGet",code="ResourceExhausted"} 1`,
-		`drakehouse_gateway_refusals_total{reason="busy"} 1`,
-		`drakehouse_gateway_refusals_total{reason="denied"} 1`,
-		`drakehouse_gateway_refusals_total{reason="unauthenticated"} 1`,
-		`drakehouse_gateway_queue_wait_seconds_bucket{le="0.005"} 1`,
-		`drakehouse_gateway_queue_wait_seconds_bucket{le="1"} 1`,
-		`drakehouse_gateway_queue_wait_seconds_bucket{le="5"} 2`,
-		`drakehouse_gateway_queue_wait_seconds_bucket{le="+Inf"} 2`,
-		`drakehouse_gateway_queue_wait_seconds_sum 2`,
-		`drakehouse_gateway_queue_wait_seconds_count 2`,
-		`drakehouse_gateway_queries_waiting 1`,
-		`drakehouse_gateway_query_slots{state="total"} 2`,
-		`drakehouse_gateway_query_slots{state="free"} 0`,
-		`drakehouse_gateway_quack_up{server="quack:q-0:9494"} 1`,
-		`drakehouse_gateway_quack_up{server="quack:q-1:9494"} 0`,
+		`limnos_gateway_calls_total{method="GetFlightInfo",code="OK"} 2`,
+		`limnos_gateway_calls_total{method="GetFlightInfo",code="Unauthenticated"} 1`,
+		`limnos_gateway_calls_total{method="DoGet",code="ResourceExhausted"} 1`,
+		`limnos_gateway_refusals_total{reason="busy"} 1`,
+		`limnos_gateway_refusals_total{reason="denied"} 1`,
+		`limnos_gateway_refusals_total{reason="unauthenticated"} 1`,
+		`limnos_gateway_queue_wait_seconds_bucket{le="0.005"} 1`,
+		`limnos_gateway_queue_wait_seconds_bucket{le="1"} 1`,
+		`limnos_gateway_queue_wait_seconds_bucket{le="5"} 2`,
+		`limnos_gateway_queue_wait_seconds_bucket{le="+Inf"} 2`,
+		`limnos_gateway_queue_wait_seconds_sum 2`,
+		`limnos_gateway_queue_wait_seconds_count 2`,
+		`limnos_gateway_queries_waiting 1`,
+		`limnos_gateway_query_slots{state="total"} 2`,
+		`limnos_gateway_query_slots{state="free"} 0`,
+		`limnos_gateway_quack_up{server="quack:q-0:9494"} 1`,
+		`limnos_gateway_quack_up{server="quack:q-1:9494"} 0`,
+		`limnos_gateway_stage_seconds_bucket{stage="check",le="0.001"} 0`,
+		`limnos_gateway_stage_seconds_bucket{stage="check",le="0.005"} 1`,
+		`limnos_gateway_stage_seconds_sum{stage="check"} 0.003`,
+		`limnos_gateway_stage_seconds_count{stage="check"} 1`,
+		`limnos_gateway_stage_seconds_bucket{stage="statement",le="1"} 0`,
+		`limnos_gateway_stage_seconds_bucket{stage="statement",le="5"} 1`,
+		`limnos_gateway_stage_seconds_count{stage="session"} 0`,
+		`limnos_gateway_quack_running{server="quack:q-0:9494"} 2`,
+		`limnos_gateway_quack_memory_bytes{server="quack:q-0:9494"} 1024`,
+		`limnos_gateway_quack_working_bytes{server="quack:q-0:9494"} 512`,
+		`limnos_gateway_quack_spill_bytes{server="quack:q-0:9494"} 0`,
+		`limnos_gateway_quack_threads{server="quack:q-0:9494"} 4`,
 	} {
 		if !strings.Contains(out.String(), want+"\n") {
 			t.Errorf("missing %s in:\n%s", want, out.String())
 		}
+	}
+	if strings.Contains(out.String(), `memory_bytes{server="quack:q-1:9494"}`) {
+		t.Error("a server without figures got a memory line")
 	}
 }
 
@@ -63,7 +82,7 @@ func TestPoolRecordsWaits(t *testing.T) {
 	count := func() (n uint64) {
 		stats.mu.Lock()
 		defer stats.mu.Unlock()
-		for _, c := range stats.waits {
+		for _, c := range stats.waits.counts {
 			n += c
 		}
 		return n

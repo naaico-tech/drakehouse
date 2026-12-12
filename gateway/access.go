@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,7 @@ type principal struct {
 	name    string
 	admin   bool
 	grants  []grant
+	sources map[string][][2]string // connectors it may read, by lowercased name: the tables picked, or nil for all
 	user    int64
 	token   int64
 	expires time.Time // zero: never
@@ -51,11 +53,28 @@ func caller(ctx context.Context) *principal {
 	return p
 }
 
-// may reports whether p may read (or write) path: [catalog, schema] or [catalog, schema, table].
-// Only the lake can be granted; DuckDB names are case-insensitive, so grants match that way.
+// may reports whether p may read (or write) path: [catalog, schema] or [catalog, schema, table] in
+// the lake, or a connector read ["", connector, schema, table], or ["", connector] when what it
+// reads isn't one table (see walk). Connectors are only read. Lake names are case-insensitive, as in
+// DuckDB, so grants match that way; a connector's picked tables are PostgreSQL names and match exactly.
 func (p *principal) may(path []string, write bool) bool {
 	if p.admin {
 		return true
+	}
+	if len(path) > 1 && path[0] == "" {
+		tables, ok := p.sources[strings.ToLower(path[1])]
+		if write || !ok {
+			return false
+		}
+		if tables == nil {
+			return true // the whole connector, as its login sees it
+		}
+		for _, t := range tables {
+			if len(path) == 4 && t[0] == path[2] && t[1] == path[3] {
+				return true
+			}
+		}
+		return false
 	}
 	if len(path) < 2 || len(path) > 3 || !strings.EqualFold(path[0], "lake") {
 		return false
@@ -179,6 +198,11 @@ func (t *tokens) load(ctx context.Context, hash []byte) (*principal, error) {
 		SELECT DISTINCT g.schema_name, coalesce(g.table_name, ''), g.privilege = 'write'
 		FROM control.user_roles ur JOIN control.data_grants g ON g.role = ur.role
 		WHERE ur.user_id = $1`
+	const sources = `
+		SELECT DISTINCT c.name, c.tables::text
+		FROM control.user_roles ur JOIN control.connector_grants g ON g.role = ur.role
+		JOIN control.connectors c ON c.name = g.connector
+		WHERE ur.user_id = $1 AND c.enabled AND c.role = 'source'`
 	unavailable := func(err error) error {
 		log.Printf("token lookup failed: %v", err)
 		return status.Error(codes.Unavailable, "cannot check tokens right now")
@@ -216,6 +240,35 @@ func (t *tokens) load(ctx context.Context, hash []byte) (*principal, error) {
 		p.grants = append(p.grants, g)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, unavailable(err)
+	}
+	srows, err := t.pg.QueryContext(ctx, sources, p.user)
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+		return p, nil // a control plane from before connector grants: there are none
+	}
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	defer srows.Close()
+	p.sources = map[string][][2]string{}
+	for srows.Next() {
+		var c string
+		var picked sql.NullString
+		if err := srows.Scan(&c, &picked); err != nil {
+			return nil, unavailable(err)
+		}
+		var tables [][2]string
+		if picked.Valid {
+			if err := json.Unmarshal([]byte(picked.String), &tables); err != nil {
+				return nil, unavailable(err)
+			}
+			if tables == nil {
+				tables = [][2]string{} // picked none: nothing, rather than everything
+			}
+		}
+		p.sources[strings.ToLower(c)] = tables
+	}
+	if err := srows.Err(); err != nil {
 		return nil, unavailable(err)
 	}
 	return p, nil
@@ -257,40 +310,148 @@ func (s authedStream) Context() context.Context { return s.ctx }
 //
 // It returns the connection q runs on, and a function to call once q is done: conn itself, or
 // for a statement that only reads catalog metadata, a private catalog holding just what the
-// caller may read (see catalog.go).
-func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), error) {
+// caller may read (see catalog.go), and what the check found (see verdict).
+func allow(ctx context.Context, conn *sql.Conn, q string) (run *sql.Conn, done func(), v verdict, err error) {
 	p := caller(ctx)
 	if p == nil {
-		return nil, nil, status.Error(codes.Unauthenticated, "missing or invalid token")
+		return nil, nil, v, status.Error(codes.Unauthenticated, "missing or invalid token")
 	}
 	if p.admin || pinned(conn) && txWord(q) != "" { // a pinned model's BEGIN, COMMIT or ROLLBACK (see pin.go)
-		return conn, func() {}, nil
+		return conn, func() {}, v, nil
 	}
 	var plan string
-	if err := conn.QueryRowContext(ctx, "SELECT json_serialize_plan("+quote(q)+")::VARCHAR").Scan(&plan); err != nil {
-		return nil, nil, err
+	var snap uint64
+	key := sha256.Sum256([]byte(q))
+	reuse := clean(conn)
+	t := time.Now()
+	if c, ok := checks.get(key); ok && reuse {
+		if err := conn.QueryRowContext(ctx, snapshotSQL).Scan(&snap); err != nil {
+			return nil, nil, v, err
+		}
+		if snap == c.snap {
+			stats.stage("check", time.Since(t))
+			return conn, func() {}, verdict{readOnly: true, snap: snap, atSnap: true}, p.mayRead(c.reads)
+		}
+	}
+	if err = conn.QueryRowContext(ctx, "SELECT json_serialize_plan("+quote(q)+")::VARCHAR").Scan(&plan); err != nil {
+		return nil, nil, v, err
 	}
 	reads, writes, catalog, err := tablesIn([]byte(plan))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, v, err
 	}
+	// Only lake reads ask for the snapshot, so connector statements don't depend on the lake's
+	// catalog database. Same transaction, so it is the snapshot q was just planned at.
+	if reuse && !catalog && len(writes) == 0 && inLake(reads) && conn.QueryRowContext(ctx, snapshotSQL).Scan(&snap) == nil {
+		checks.put(key, checked{snap, reads})
+		v.snap, v.atSnap = snap, true
+	}
+	stats.stage("check", time.Since(t))
 	if catalog {
 		if len(reads)+len(writes) > 0 {
-			return nil, nil, status.Error(codes.PermissionDenied, "catalog metadata can't be combined with tables in one statement")
+			return nil, nil, v, status.Error(codes.PermissionDenied, "catalog metadata can't be combined with tables in one statement")
 		}
-		return privateCatalog(ctx, conn, p)
+		run, done, err = privateCatalog(ctx, conn, p)
+		return run, done, verdict{readOnly: true}, err
 	}
 	for _, w := range writes {
 		if !p.may(w, true) {
-			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, strings.Join(w, "."))
+			return nil, nil, v, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, dotted(w))
 		}
 	}
+	if err = p.mayRead(reads); err != nil {
+		return nil, nil, v, err
+	}
+	v.readOnly = len(writes) == 0
+	for _, r := range reads {
+		if v.readOnly && len(r) == 4 && r[0] == "" { // a connector table (see pushdown.go)
+			v.scans = scansIn([]byte(plan))
+			break
+		}
+	}
+	return conn, func() {}, v, nil
+}
+
+// verdict is what allow found about a statement: readOnly, it writes nothing (false for one that
+// isn't checked); snap, when atSnap, the lake snapshot it runs at, known for a read of lake tables
+// alone on a default Quack session (see checks), whose result is then the same for any caller.
+// scans lists the connector tables a read takes through their views, for pushFilters.
+type verdict struct {
+	readOnly bool
+	snap     uint64
+	atSnap   bool
+	scans    []scan
+}
+
+func (p *principal) mayRead(reads [][]string) error {
 	for _, r := range reads {
 		if !p.may(r, false) {
-			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no read grant on %s", p.name, strings.Join(r, "."))
+			return status.Errorf(codes.PermissionDenied, "%s has no read grant on %s", p.name, dotted(r))
 		}
 	}
-	return conn, func() {}, nil
+	return nil
+}
+
+// snapshotSQL reads the DuckLake snapshot of the transaction it runs in. It stays put when another
+// transaction commits, so a statement planned at a snapshot reads the same tables at that snapshot.
+const snapshotSQL = "SELECT id FROM lake.current_snapshot()"
+
+// checks remembers what read-only statements over lake tables read, by statement text and the
+// snapshot they were planned at, so a repeat at the same snapshot skips json_serialize_plan
+// (about 14 ms). Grants are still checked per caller. Connector tables, catalog metadata and
+// writes are always planned. Every Quack server attaches the same lake, so snapshot ids agree.
+//
+// Statement text means the same tables only in a default Quack session: see clean. It also
+// assumes a session's transaction holds no uncommitted lake writes when a cacheable read runs;
+// true today, as DoPutPreparedStatementUpdate runs one statement template per transaction.
+// shortcut: a lake recreated under a running gateway restarts snapshot ids, so restart gateways
+// after recreating a lake; add snapshot_time to the key if that ever happens in place.
+var checks = keyed[checked]{m: map[[32]byte]checked{}}
+
+// A Quack session belongs to a slot's DuckDB instance, not to one CONNECT: search_path, USE,
+// temporary views and macros set there outlive the statement. Checked callers can't set any (SET
+// and writes outside the lake are refused), but admins and pins can, so the instances they have
+// run on are tainted until reopened, and the conns of checked sessions on clean ones are listed.
+var tainted, cleanConns sync.Map
+
+func clean(conn *sql.Conn) bool { _, ok := cleanConns.Load(conn); return ok }
+
+type checked struct {
+	snap  uint64
+	reads [][]string
+}
+
+// keyed is a map by statement hash, bounded at maxKeyed entries.
+type keyed[V any] struct {
+	mu sync.Mutex
+	m  map[[32]byte]V
+}
+
+const maxKeyed = 10000
+
+func (c *keyed[V]) get(k [32]byte) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.m[k]
+	return v, ok
+}
+
+func (c *keyed[V]) put(k [32]byte, v V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.m) >= maxKeyed { // shortcut: drops everything when full, use an LRU if the hit rate suffers
+		clear(c.m)
+	}
+	c.m[k] = v
+}
+
+func inLake(reads [][]string) bool {
+	for _, r := range reads {
+		if len(r) == 0 || !strings.EqualFold(r[0], "lake") {
+			return false
+		}
+	}
+	return true
 }
 
 // Operators that touch no data by themselves. Any operator not listed here, in writeOps or
@@ -335,6 +496,10 @@ func tablesIn(plan []byte) (reads, writes [][]string, catalog bool, err error) {
 		case "permission": // the Quack server's lockdown, such as a file read
 			return nil, nil, false, status.Error(codes.PermissionDenied, root.Message)
 		}
+		if root.Message == "PostgresScanSerialize" { // a connector's raw <name>__pg catalog, read directly
+			return nil, nil, false, status.Error(codes.PermissionDenied, "statement refused: read a connector "+
+				"through its own catalog (pos.public.customers for the connector pos), not its __pg catalog")
+		}
 		return nil, nil, false, status.Errorf(codes.PermissionDenied, "statement refused: it can't be checked against grants (%s)", root.Message)
 	}
 	if len(root.Plans) != 1 {
@@ -352,6 +517,18 @@ func walk(n any, reads, writes *[][]string, catalog *bool) error {
 			case t == "LOGICAL_GET":
 				if p := qualified(v["function_data"]); p != nil {
 					*reads = append(*reads, p)
+				} else if fn := strings.Join(namePath(v["qname"]), "."); fn == "system.main.postgres_query" {
+					// A read of a mounted PostgreSQL connector (its views read through this). The path
+					// starts with "", which no qualified name has, so it can't be mistaken for one.
+					c, sql, err := pushedDown(v)
+					if err != nil {
+						return err
+					}
+					if m := oneTable.FindStringSubmatch(sql); m != nil && (m[3] == "" || safePredicate(m[3])) {
+						*reads = append(*reads, []string{"", c, unquote(m[1]), unquote(m[2])})
+					} else {
+						*reads = append(*reads, []string{"", c}) // any other SQL: only a grant on every table allows it
+					}
 				} else if fn := strings.Join(namePath(v["qname"]), "."); catalogFns[fn] {
 					*catalog = true
 				} else if !harmless[fn] {
@@ -382,6 +559,44 @@ func walk(n any, reads, writes *[][]string, catalog *bool) error {
 		}
 	}
 	return nil
+}
+
+// oneTable is the SQL of the view the Quack server makes for a connector's table: it reads
+// exactly that table, so a grant on only some of the connector's tables can allow it.
+// pushFilters adds a WHERE that safePredicate allows, which still reads only that table.
+var oneTable = regexp.MustCompile(`^SELECT \* FROM "((?:[^"]|"")+)"\."((?:[^"]|"")+)"(?: WHERE (.+))?$`)
+
+func unquote(ident string) string { return strings.ReplaceAll(ident, `""`, `"`) }
+
+// dotted names a path in an error message.
+func dotted(path []string) string { return strings.TrimPrefix(strings.Join(path, "."), ".") }
+
+// pushedDown returns the connector a postgres_query scan reads and the SQL it sends: the Quack
+// server attaches connector pos's PostgreSQL as pos__pg. Any other catalog is refused, DuckLake's
+// own catalog database among them, as is a scan that may change PostgreSQL (attached read-only as well).
+func pushedDown(get map[string]any) (string, string, error) {
+	refuse := status.Error(codes.PermissionDenied, "postgres_query is allowed only on a connector you may read")
+	params, _ := get["parameters"].([]any)
+	if len(params) < 2 {
+		return "", "", refuse
+	}
+	first, _ := params[0].(map[string]any)
+	raw, _ := first["value"].(string)
+	second, _ := params[1].(map[string]any)
+	sql, isText := second["value"].(string)
+	c, ok := strings.CutSuffix(strings.ToLower(raw), "__pg")
+	if !ok || c == "" || strings.HasPrefix(c, "_") || !isText {
+		return "", "", refuse
+	}
+	named, _ := get["named_parameters"].([]any)
+	for _, n := range named {
+		kv, _ := n.(map[string]any)
+		val, _ := kv["value"].(map[string]any)
+		if kv["key"] == "modifies_database" && val["value"] != false {
+			return "", "", status.Error(codes.PermissionDenied, "connectors are read-only")
+		}
+	}
+	return c, sql, nil
 }
 
 // qualified returns m.qualified_name.path, or nil if there is none.

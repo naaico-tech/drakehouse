@@ -64,6 +64,9 @@ code { font: 13px var(--dh-mono); }
 time { white-space: nowrap; }
 .muted { color: var(--dh-muted); }
 .skip { position: absolute; left: -999px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* "How this works": a page's longer explanation, closed until asked for. */
+details.how { margin: 0 0 var(--dh-s3); } details.how > summary { cursor: pointer; color: var(--dh-accent); min-height: 2rem; }
 .skip:focus { left: var(--dh-s4); top: var(--dh-s2); background: var(--dh-bg); padding: var(--dh-s2) var(--dh-s4); z-index: 2; }
 
 /* ---------- layout: sidebar, top bar, content ---------- */
@@ -81,7 +84,6 @@ body.app { display: grid; grid-template-columns: var(--dh-sidebar-width) minmax(
 .topbar { display: flex; justify-content: space-between; align-items: center; gap: var(--dh-s4); min-height: 56px; padding: 0 var(--dh-s8);
   background: var(--dh-sidebar); border-bottom: 1px solid var(--dh-line); }
 .topbar form { display: flex; align-items: center; gap: var(--dh-s4); }
-.topbar select.theme { min-height: 36px; background: transparent; color: var(--dh-muted); }
 main { padding: var(--dh-s6) var(--dh-s8) 3rem; max-width: 80rem; }
 body.auth main { max-width: 24rem; margin: 10vh auto; padding: var(--dh-s8); background: var(--dh-surface);
   border: 1px solid var(--dh-line); border-radius: var(--dh-radius); }
@@ -180,6 +182,33 @@ main > form > button, fieldset button, button.primary { background: var(--dh-acc
 main > form > button:hover, fieldset button:hover, button.primary:hover { filter: brightness(.9); }
 button[data-confirm]:hover { border-color: var(--dh-bad); color: var(--dh-bad); }
 form.inline { display: inline; }
+/* A link that acts as a button (a page's main action, which opens another page), and a <summary> that opens a menu. */
+a.button, summary.button { display: inline-flex; align-items: center; gap: var(--dh-s2); box-sizing: border-box; min-height: var(--dh-control);
+  padding: 0 var(--dh-s4); border-radius: var(--dh-radius); border: 1px solid var(--dh-edge); color: var(--dh-fg); font-weight: 600;
+  text-decoration: none; cursor: pointer; white-space: nowrap; }
+a.button:hover, summary.button:hover { border-color: var(--dh-fg); }
+a.button.primary, summary.button.primary { background: var(--dh-accent); color: var(--dh-on-accent); border-color: var(--dh-accent); }
+a.button.primary:hover, summary.button.primary:hover { filter: brightness(.9); }
+
+/* ---------- page head and tabs (macros.html) ---------- */
+.page-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--dh-s3); margin-bottom: var(--dh-s4); }
+.page-head h1 { margin: 0; }
+.tabs { display: flex; gap: var(--dh-s1); overflow-x: auto; border-bottom: 1px solid var(--dh-line); margin: var(--dh-s4) 0 var(--dh-s4); }
+.tabs a { display: flex; align-items: center; min-height: var(--dh-control); padding: 0 var(--dh-s4); color: var(--dh-muted); text-decoration: none; white-space: nowrap; }
+.tabs a:hover { color: var(--dh-fg); }
+.tabs a[aria-current] { color: var(--dh-fg); font-weight: 600; box-shadow: inset 0 -3px var(--dh-accent); }
+
+/* ---------- top-bar menus: + New and the account ---------- */
+.topbar-end { display: flex; align-items: center; gap: var(--dh-s3); }
+details.menu { position: relative; }
+details.menu > summary { list-style: none; } details.menu > summary::-webkit-details-marker { display: none; }
+details.menu ul { position: absolute; right: 0; top: calc(100% + var(--dh-s1)); z-index: 10; min-width: 12rem; margin: 0; padding: var(--dh-s2);
+  list-style: none; background: var(--dh-surface); border: 1px solid var(--dh-edge); border-radius: var(--dh-radius); box-shadow: 0 12px 32px #0006; }
+details.menu li > a, details.menu li > form > button { display: flex; align-items: center; width: 100%; min-height: 40px; padding: 0 var(--dh-s3);
+  border: 0; border-radius: var(--dh-radius); color: var(--dh-fg); text-decoration: none; font-weight: 400; background: none; }
+details.menu li > a:hover, details.menu li > form > button:hover { background: var(--dh-raised); }
+details.menu label { display: flex; align-items: center; justify-content: space-between; gap: var(--dh-s3); margin: 0; padding: var(--dh-s1) var(--dh-s3); }
+.avatar { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--dh-raised); font-size: var(--dh-small); }
 
 /* ---------- tiles: a row of headline figures (Overview's health strip, Workers) ---------- */
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: var(--dh-s3); margin: var(--dh-s4) 0 0; padding: 0; list-style: none; }
@@ -191,6 +220,55 @@ form.inline { display: inline; }
 .tiles li[data-alert] strong { color: var(--dh-signal); }
 .tiles li[data-alert=bad] { border-color: var(--dh-bad); box-shadow: inset 3px 0 var(--dh-bad); }
 .tiles li[data-alert=bad] strong { color: var(--dh-bad); }
+.spark { display: block; width: 100%; height: 20px; margin-top: var(--dh-s1); }
+.spark polyline { fill: none; stroke: var(--dh-accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+
+/* The confirm dialog (base.html) for data-confirm buttons: what it does, then Cancel and the action. */
+#confirm { width: min(28rem, calc(100vw - 2rem)); padding: var(--dh-s4) var(--dh-s6); background: var(--dh-surface); color: var(--dh-fg);
+  border: 1px solid var(--dh-edge); border-radius: var(--dh-radius); }
+#confirm::backdrop { background: #04121780; }
+#confirm p { margin: 0 0 var(--dh-s4); }
+#confirm .actions { display: flex; justify-content: flex-end; gap: var(--dh-s3); }
+button.danger { background: var(--dh-bad); border-color: var(--dh-bad); color: var(--dh-on-accent); }
+.badge.disabled { color: var(--dh-muted); }
+/* A dbt project's run matrix (project.html): its models and tests by its last runs. */
+table.matrix { width: auto; }
+table.matrix th[scope=row] { font-weight: 400; white-space: nowrap; }
+table.matrix td { padding: 2px; }
+table.matrix .cell { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 3px; background: var(--dh-good);
+  color: var(--dh-on-accent); text-decoration: none; font-weight: 700; }
+table.matrix .cell[data-status=error], table.matrix .cell[data-status=fail] { background: var(--dh-bad); }
+table.matrix .cell[data-status=error]::after, table.matrix .cell[data-status=fail]::after { content: "×"; }
+table.matrix .cell[data-status=warn] { background: var(--dh-signal); }
+table.matrix .cell[data-status=skipped] { background: var(--dh-raised); outline: 1px solid var(--dh-line); }
+
+/* Facts about one thing, label beside value. */
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: var(--dh-s1) var(--dh-s4); margin: var(--dh-s4) 0; }
+dl.facts dt { color: var(--dh-muted); } dl.facts dd { margin: 0; }
+/* A row of filters above a list, sent as a GET so the filtered view has its own address. */
+form.filters { display: flex; flex-wrap: wrap; align-items: end; gap: var(--dh-s3); margin: var(--dh-s3) 0; }
+
+/* ---------- Data explorer: the catalog tree beside the page ---------- */
+.data-layout { display: grid; grid-template-columns: minmax(12rem, 16rem) minmax(0, 1fr); gap: var(--dh-s6); align-items: start; }
+@media (max-width: 52rem) { .data-layout { grid-template-columns: minmax(0, 1fr); } }
+.tree { position: sticky; top: var(--dh-s4); max-height: calc(100vh - 6rem); overflow: auto; font-size: var(--dh-small);
+  padding: var(--dh-s2) var(--dh-s3); background: var(--dh-surface); border: 1px solid var(--dh-line); border-radius: var(--dh-radius); }
+.tree details details { margin-left: var(--dh-s3); }
+.tree summary { cursor: pointer; min-height: 1.75rem; display: list-item; }
+.tree ul { list-style: none; margin: 0 0 0 var(--dh-s4); padding: 0; }
+.tree li a { display: inline-block; min-height: 1.5rem; }
+.tree a[aria-current] { font-weight: 600; color: var(--dh-accent); }
+.tree p { margin: var(--dh-s1) 0 var(--dh-s1) var(--dh-s4); }
+.tree .tree-group { margin: var(--dh-s3) 0 var(--dh-s1); font-size: var(--dh-small); text-transform: uppercase; letter-spacing: .04em; color: var(--dh-muted); }
+.tree-add { display: inline-block; margin-top: var(--dh-s2); }
+
+/* ---------- Home: what needs attention and recent work, side by side ---------- */
+.home-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 0 var(--dh-s6); }
+ul.list { list-style: none; margin: var(--dh-s2) 0 0; padding: var(--dh-s1) var(--dh-s4); background: var(--dh-surface);
+  border: 1px solid var(--dh-line); border-radius: var(--dh-radius); }
+ul.list li { display: flex; justify-content: space-between; align-items: center; gap: var(--dh-s3); min-height: var(--dh-control);
+  border-bottom: 1px solid var(--dh-line); }
+ul.list li:last-child { border-bottom: 0; }
 
 /* ---------- status: text colour, badges, alerts ---------- */
 .failed, .error, .fail { color: var(--dh-bad); font-weight: 600; }

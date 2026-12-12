@@ -43,7 +43,9 @@ other accent colours. Text on every surface meets WCAG AA (4.5:1) in both themes
 
 - **Buttons** are quiet outlines. The main action of a form is filled with the accent: a button directly in a `<form>` or
   in a `<fieldset>`, or one with class `primary` (Run now). A button whose action can't be undone gets
-  `data-confirm="Question?"`: it asks before the form is sent and turns red on hover.
+  `data-confirm="Question?"`: it asks before the form is sent and turns red on hover. The question opens in
+  the page's own dialog (`#confirm` in `base.html`), with Cancel focused and the button's label on the red button. Name
+  the object and what happens to it: "Delete the role Analyst? Its 3 users lose what it grants."
 - **Forms** that add something are a `<fieldset>` with a `<legend>`. Every control has a `<label>` (or an
   `aria-label` when a visible one would repeat the column header).
 - **Status** of a run, a dbt node or a statement is a badge: `<span class="badge success|failed|error|pass|fail|queued|running|warn">`.
@@ -86,9 +88,84 @@ static files. Once it has a static route, serve `vendor/datatables-3.1.6.min.js`
 The vendored file is the package's `js/dataTables.min.js`, wrapped in `{% raw %}` so Jinja leaves it alone;
 to upgrade, replace it the same way and update the version in its name and in `tables.html`.
 
+The Queries page's editor is [CodeMirror](https://codemirror.net/5/) 5.65.21 (MIT), vendored as
+`vendor/codemirror-5.65.21.js`: the npm package's `lib/codemirror.js`, `mode/sql/sql.js`, `addon/hint/show-hint.js`
+and `addon/hint/sql-hint.js`, concatenated unchanged. At about 490 KB it is too big to inline, so the control plane
+serves it at `/vendor/codemirror-5.65.21.js`, cached for good; its CSS (9 KB) is inlined. To upgrade, rebuild the file
+the same way, rename it and its route with the new version, and update `queries.html`. Without it, the page falls back to
+the plain textarea and the form posts as before.
+
 ## Accessibility and phones
 
 - Keyboard: a Skip to content link comes first; focus is an accent-coloured outline on everything.
 - Text meets WCAG AA contrast on every surface in both themes; muted text is 8.6:1 (dark) and 5.9:1 (light) on the canvas.
 - Below 48rem the sidebar becomes one scrolling row of pages above the content, and tables scroll sideways
   inside their panel instead of widening the page.
+
+## Product standards
+
+Rules every page meets, so the panel reads like the data tools people already know (Snowsight, Databricks SQL,
+BigQuery, dbt Cloud). Pages built before these rules are being brought in line in phases; a new page follows them now.
+`python3 control/check_templates.py` (run in CI) checks the ones a page can break silently: no `colspan` rows, a
+`data-table` has `<thead>` and `<tbody>`, and every `p.error` or `div.error` has `role="alert"`.
+
+- **Navigation by job.** Sidebar groups: Home; SQL (editor, query history, connecting a client); Data (explorer,
+  sources); Pipelines (dbt projects, runs); Compute (workers); Admin (users and roles, tokens, audit log, settings).
+  Two levels at most: a sidebar page, then tabs inside it. Every object (table, query, run, user, source, worker) has
+  its own URL and can be reached from Go to.
+- **Page anatomy.** Breadcrumbs, then the title with its status badge, a one-line description (at most 120
+  characters), the main action at the top right, tabs, then the content. Longer explanation goes in a closed
+  `<details>` ("How this works") under the description, or in these docs. Creating something opens its own page,
+  not a form under the list.
+- **Words.** One name per thing, from the glossary below, in the UI, the docs and error messages alike. Sentence
+  case. A button is a verb naming its object: "Add source", "Revoke token".
+- **Lists.** Every list is a filterable table (see Tables). Its first column is the object's name, linked to its
+  page. Row actions sit in one last column, two at most. Numbers are right-aligned with thousands separators; sizes
+  in KiB, MiB, GiB; durations as 1h 4m.
+- **States.** Five, each designed:
+  - empty: what would be here and how to add it, as a sentence in place of the table;
+  - loading: anything slower than a second shows progress ("Running · 2.4 s", with Cancel where it can be cancelled);
+  - error: what failed, the likely cause and what to do, with the raw message after it;
+  - stale or degraded: a page that refreshes itself says when it last did and offers Pause; degraded but working is
+    a `warning`;
+  - no access: name the grant that's missing and who can give it.
+- **Status words.** queued, running, succeeded, failed, cancelled, warning, disabled, unknown. Each is a badge with
+  its word; amber is for running and attention only, red for failed only. Today's `success`, `ok`, `up`, `enabled`
+  and `mounted` all mean succeeded and are shown with the `success` class; they are renamed as their pages move to
+  this list.
+- **Forms.** Label above the field, help under it, a server error next to the field it concerns, and what was typed
+  kept after an error. What can't be undone asks first and names the object and the consequence.
+- **Time.** Stored and sorted in UTC. A table's time columns say "(UTC)" in their header until a page carries one
+  "Times in UTC" note; relative within a week, with the exact time on hover (see Dates).
+- **Accessibility.** As below: AA contrast, 44px controls, visible focus, a skip link, reduced motion. A region that
+  refreshes itself announces only a one-line summary (`aria-live="polite"`), never a whole table.
+
+## Glossary
+
+| On screen | In the code | Means |
+| --- | --- | --- |
+| Worker | Quack server (`quack/`) | A DuckDB server that runs queries; shown as "Worker", with "Quack server" beside it where that helps |
+| Coordinator | gateway (`gateway/`) | The Flight SQL entry point: checks grants, queues statements and sends them to workers |
+| dbt runner | dbt worker (`worker/`) | A process that takes one dbt run at a time |
+| Query | statement | One SQL statement, from the editor or any client |
+| Lake | DuckLake catalog `lake` | The lake's schemas and tables |
+| Source | connector with role source | An outside database mounted read-only as a catalog of the same name |
+| Destination | connector with role destination | An outside database or bucket kept for Limnos to write to |
+| dbt project | project | A Git repository of dbt models, with its schedule and webhook |
+| Run | run | One execution of a dbt project |
+| Token | SQL token, CI token | A bearer credential for clients; a CI token belongs to a project's service account |
+
+The pages use these names. Where a row names a worker or coordinator, a muted "Quack server" or "gateway" after it
+ties it to the logs.
+
+## Page layout
+
+- `macros.html` holds the shared pieces; import it with `{% import "macros.html" as ui %}`.
+  `ui.head(title, href, label)` is the page title with its one primary action at the right;
+  `ui.tabs(items, current)` is a row of link tabs, each `(key, href, label)`, the current one marked `aria-current`.
+- A list page has no create form. Its primary action links to the form's own page (`/projects/new`, `/users/new`,
+  …), which posts where the old form did. The top bar's **+ New** menu lists the same pages, filtered by permission.
+- Tabs are links (`?tab=`), so they work without script and survive the page's own refresh.
+- The account menu holds the theme, password, own tokens and Sign out.
+- `ui.tree(schemas, sources, manage, at)` is the Data explorer's catalog → schema → table tree, in `<details>`, with the
+  branch holding the current page open. Every Data page shows it beside its content.

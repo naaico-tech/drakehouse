@@ -1,0 +1,46 @@
+{{- if .Values.quack.autoscaling.enabled }}
+{{- if not .Values.quack.autoscaling.prometheusAddress }}
+{{- fail "quack.autoscaling.prometheusAddress: name the Prometheus that scrapes the gateways" }}
+{{- end }}
+{{- range $pool := include "limnos.pools" . | fromYamlArray }}
+{{- with $ }}
+{{- $gateways := $pool.gatewayReplicas | default .Values.gateway.replicas }}
+{{- $sel := printf "namespace=%q,pod=~%q" .Release.Namespace (printf "%s-[0-9]+" $pool.gateway) }}
+---
+# Sizes the {{ $pool.name }} pool's Quack servers to what its gateways run and queue: a server per
+# {{ $gateways }} gateways x gateway.maxConcurrentQueries statements, the slots a server gives them.
+# A server removed finishes its statements first (see quack/server.py).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $pool.quack }}
+  labels:
+    {{- include "limnos.labels" (list . "quack") | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ $pool.quack }}
+  minReplicaCount: {{ $pool.replicas }}
+  maxReplicaCount: {{ $pool.max }}
+  pollingInterval: 15
+  cooldownPeriod: {{ .Values.quack.autoscaling.cooldownSeconds }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: {{ .Values.quack.autoscaling.cooldownSeconds }}
+          policies: [{type: Pods, value: 1, periodSeconds: 60}]
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: {{ .Values.quack.autoscaling.prometheusAddress | quote }}
+        query: >-
+          sum(limnos_gateway_queries_waiting{ {{- $sel -}} })
+          + sum(limnos_gateway_query_slots{ {{- $sel -}} ,state="total"})
+          - sum(limnos_gateway_query_slots{ {{- $sel -}} ,state="free"})
+        threshold: {{ mul .Values.gateway.maxConcurrentQueries $gateways | quote }}
+        ignoreNullValues: "false"
+{{- end }}
+{{- end }}
+{{- end }}

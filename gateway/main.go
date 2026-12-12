@@ -1,10 +1,12 @@
-// Command gateway is the Flight SQL entry point for Drakehouse. It authenticates each call
+// Command gateway is the Flight SQL entry point for Limnos. It authenticates each call
 // with a personal token (or the break-glass admin token), checks every statement against the
 // caller's data grants (see access.go) and runs it on one Quack server.
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -15,15 +17,19 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	duckdb "github.com/duckdb/duckdb-go/v2"
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -46,6 +52,24 @@ func main() {
 	slots, err := strconv.Atoi(getenv("MAX_CONCURRENT_QUERIES", "4"))
 	if err != nil || slots < 1 {
 		log.Fatal("MAX_CONCURRENT_QUERIES must be a positive whole number")
+	}
+	if runs.limit, err = time.ParseDuration(getenv("LONG_QUERY", "1s")); err != nil || runs.limit < 0 {
+		log.Fatal("LONG_QUERY must be a duration such as 1s, or 0 to treat every statement alike")
+	}
+	cacheMB, err := strconv.Atoi(getenv("RESULT_CACHE_MB", "64"))
+	if err != nil || cacheMB < 0 {
+		log.Fatal("RESULT_CACHE_MB must be a whole number of MiB, or 0 to turn the result cache off")
+	}
+	if cacheMB > 0 { // see results.go
+		maxResult = cacheMB << 20 / 64
+		results = newMemStore(cacheMB << 20)
+		if u := os.Getenv("REDIS_URL"); u != "" {
+			opt, err := redis.ParseURL(u)
+			if err != nil {
+				log.Fatal("REDIS_URL must be a redis:// or rediss:// URL")
+			}
+			results = redisStore{redis.NewClient(opt)}
+		}
 	}
 	wait, err := time.ParseDuration(getenv("QUEUE_TIMEOUT", "30s"))
 	if err != nil || wait <= 0 {
@@ -164,12 +188,24 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 	if checked {
 		first = "BEGIN TRANSACTION"
 	}
-	sl, conn, err := s.connect(ctx, first, false)
+	key := sha256.Sum256([]byte(q))
+	sl, conn, err := s.connect(ctx, first, runs.use(key), warmFor(key))
 	if err != nil {
 		return err
 	}
+	ran := time.Now()
 	onSlot(ctx, sl)
+	if _, t := tainted.Load(sl.db); !checked {
+		tainted.Store(sl.db, true)
+	} else if !t {
+		cleanConns.Store(conn, true)
+	}
 	defer func() {
+		runs.put(key, time.Since(ran))
+		if err == nil {
+			ranOn(key, sl.srv)
+		}
+		cleanConns.Delete(conn)
 		onSlot(ctx, nil)
 		disconnect(conn)
 		if lost(err) { // the server restarted while the statement ran: the next query opens a new instance
@@ -195,20 +231,22 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 
 // connect takes a slot (for a pinned model if pin) and CONNECTs one of its connections, running
 // first there. A server that can't be reached leaves rotation and the next slot comes from another.
-func (s *server) connect(ctx context.Context, first string, pin bool) (*slot, *sql.Conn, error) {
+func (s *server) connect(ctx context.Context, first string, u use, near *quackServer) (*slot, *sql.Conn, error) {
 	for { // ends: each failure takes a server out, and acquire fails once none is left
-		sl, err := s.pool.acquireFor(ctx, pin)
+		sl, err := s.pool.acquireNear(ctx, u, near)
 		if err != nil {
 			return nil, nil, err
 		}
+		t := time.Now()
 		conn, err := sl.connect(ctx, first)
 		if err == nil {
+			stats.stage("session", time.Since(t))
 			return sl, conn, nil
 		}
 		if status.Code(err) == codes.Unavailable {
 			s.pool.setDown(sl.srv, true, err)
 		}
-		if pin {
+		if u == usePin {
 			s.pool.unpin(sl)
 		} else {
 			s.pool.release(sl)
@@ -248,31 +286,33 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 	query := string(t.GetStatementHandle())
 	schema, errc, out := make(chan *arrow.Schema, 1), make(chan error, 1), make(chan flight.StreamChunk)
 	go func() {
-		defer close(out)
+		var ended sync.Once
+		end, early := func() { ended.Do(func() { close(out) }) }, false
+		defer end()
 		started, start, rows := false, time.Now(), int64(0)
 		ctx, lq := inflight.track(ctx, query)
 		err := s.session(ctx, query, func(conn *sql.Conn) error {
-			run, done, err := allow(ctx, conn, query)
+			run, done, v, err := allow(ctx, conn, query)
 			if err != nil {
 				return err
 			}
 			defer done()
-			return run.Raw(func(dc any) error {
-				ar, err := duckdb.NewArrowFromConn(dc.(driver.Conn))
-				if err != nil {
-					return err
+			sent := query
+			if len(v.scans) > 0 && !pinned(conn) { // see pushdown.go
+				if pushed := pushFilters(ctx, conn, query, v.scans); pushed != "" {
+					sent = pushed
 				}
-				rdr, err := ar.QueryContext(ctx, query)
-				if err != nil {
-					return err
-				}
-				defer rdr.Release()
+			}
+			// send streams rdr to the client, keeping a copy in k unless it is nil.
+			send := func(rdr array.RecordReader, k *keeper) error {
 				schema <- rdr.Schema()
+				stats.stage("first_result", time.Since(start))
 				started = true
 				for rdr.Next() {
 					rec := rdr.RecordBatch()
 					rows += rec.NumRows()
 					lq.rows.Store(rows)
+					k.add(rec)
 					rec.Retain() // the Flight server releases each chunk after sending it
 					select {
 					case out <- flight.StreamChunk{Data: rec}:
@@ -281,7 +321,49 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 						return ctx.Err()
 					}
 				}
-				return rdr.Err()
+				if err := rdr.Err(); err != nil || !v.readOnly {
+					return err
+				}
+				// The result is complete and nothing was written: the client needn't wait for
+				// COMMIT, which session runs next on the slot.
+				early = true
+				end()
+				return nil
+			}
+			var key string
+			age := cacheAge(ctx)
+			if age > 0 && results != nil && v.atSnap { // see results.go
+				key = resultKey(query, v.snap)
+				if val, ok := results.get(ctx, key); ok {
+					if stream, ok := fresh(val, age, time.Now()); ok {
+						if rdr, err := ipc.NewReader(bytes.NewReader(stream)); err == nil {
+							defer rdr.Release()
+							stats.cached("hit")
+							return send(rdr, nil)
+						}
+					}
+				}
+				stats.cached("miss")
+			}
+			return run.Raw(func(dc any) error {
+				ar, err := duckdb.NewArrowFromConn(dc.(driver.Conn))
+				if err != nil {
+					return err
+				}
+				rdr, err := ar.QueryContext(ctx, sent)
+				if err != nil {
+					return err
+				}
+				defer rdr.Release()
+				var k *keeper
+				if key != "" {
+					k = newKeeper(rdr.Schema())
+				}
+				if err := send(rdr, k); err != nil {
+					return err
+				}
+				k.store(key, age)
+				return nil
 			})
 		})
 		err = inflight.finish(ctx, lq, err)
@@ -291,6 +373,7 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 		statements.record(ctx, query, start, rows, err)
 		switch {
 		case err == nil:
+		case early: // the client has the whole result; a failed COMMIT shows in the statement log
 		case started:
 			out <- flight.StreamChunk{Err: err}
 		default:
@@ -324,7 +407,7 @@ func (s *server) DoPutCommandStatementUpdate(ctx context.Context, cmd flightsql.
 // Through Quack the driver's RowsAffected is 0, so the count comes from the Count column
 // DuckDB returns for writes.
 func exec(ctx context.Context, conn *sql.Conn, q string) (int64, error) {
-	run, done, err := allow(ctx, conn, q)
+	run, done, _, err := allow(ctx, conn, q)
 	if err != nil {
 		return -1, err
 	}
@@ -359,7 +442,7 @@ func (s *server) resultSchema(ctx context.Context, query string) (*arrow.Schema,
 	// Never pinned: a wrapped statement that can't be a subquery fails, which would abort a pinned
 	// model's transaction. So the schema can't see tables the model's open transaction created.
 	err := s.session(ctx, "", func(conn *sql.Conn) error {
-		run, done, err := allow(ctx, conn, q) // checked as wrapped, since that is what runs
+		run, done, _, err := allow(ctx, conn, q) // checked as wrapped, since that is what runs
 		if err != nil {
 			return err
 		}

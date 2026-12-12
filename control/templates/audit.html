@@ -2,16 +2,30 @@
 {% block title %}Audit log{% endblock %}
 {% block main %}
 <h1>Audit log</h1>
+<p class="muted">Sign-ins and every change to users, roles, tokens, sources and projects, newest first: the latest
+{{ entries | length }}{% if filters.actor or filters.action or filters.target %} that match{% endif %}. Times are UTC.</p>
+<form method="get" action="/audit" class="filters">
+  <label>Who <input type="text" name="actor" value="{{ filters.actor }}" size="14"></label>
+  <label>What <select name="action"><option value="">anything</option>
+    {% for k in kinds %}<option value="{{ k }}"{% if filters.action == k %} selected{% endif %}>{{ k }}: any</option>
+      {% for a in actions if a.split('.')[0] == k %}<option{% if filters.action == a %} selected{% endif %}>{{ a }}</option>{% endfor %}{% endfor %}
+  </select></label>
+  <label>Target <input type="text" name="target" value="{{ filters.target }}" size="16"></label>
+  <button>Filter</button>{% if filters.actor or filters.action or filters.target %} <a href="/audit">Clear</a>{% endif %}
+</form>
 {% if entries %}
 <table data-table>
   <thead><tr><th>When (UTC)</th><th data-dh-filter>Who</th><th data-dh-filter>What</th><th>Target</th><th>Details</th></tr></thead>
   <tbody>
   {% for e in entries %}
-  <tr><td><time>{{ e.at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td><td>{{ e.actor }}</td><td>{{ e.action }}</td><td>{{ e.target or '' }}</td>
+  <tr><td><time>{{ e.at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td><td><a href="/audit?actor={{ e.actor | urlencode }}">{{ e.actor }}</a></td><td>{{ e.action }}</td>
+      <td>{% if e.href %}<a href="{{ e.href }}">{{ e.target }}</a>{% else %}{{ e.target or '' }}{% endif %}</td>
       <td>{% for k, v in (e.detail or {}).items() %}{{ k }}: {{ v }}<br>{% endfor %}</td></tr>
   {% endfor %}
   </tbody>
 </table>
+{% elif filters.actor or filters.action or filters.target %}
+<p class="muted">No entry matches. <a href="/audit">Clear the filters</a>.</p>
 {% else %}
 <p class="muted">Nothing recorded yet. Sign-ins and every change to users, roles, tokens and projects appear here.</p>
 {% endif %}

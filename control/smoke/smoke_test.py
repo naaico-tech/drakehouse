@@ -344,9 +344,15 @@ check("the overview shows the Quack server's DuckDB version",
 check("its health strip counts the Quack servers and gateways, all up, and the broken run among today's failures",
       body["quack_servers"] and all(q["up"] for q in body["quack_servers"]) and any(g["up"] for g in body["gateways"])
       and body["failed_day"] >= 1, (body.get("quack_servers"), body.get("failed_day")))
+# Earlier steps stop dbt workers on purpose, and the overview lists a stopped one as down for ten minutes, so check
+# that the warning matches what the overview itself reports as down rather than expecting none.
+_, fleet_now = admin.get("/")
+down = ([q["quack"] for q in fleet_now["quack_servers"] if not q["up"]]
+        + [g["gateway"] for g in fleet_now["gateways"] if not g["up"]]
+        + [w["worker"] for w in fleet_now["dbt_workers"] if not w["up"]])
 status, page = admin.get("/", html=True)
-check("and shows no out-of-rotation warning", status == 200 and 'class="tiles"' in page and "Out of rotation" not in page,
-      status)
+check("and warns about exactly what is out of rotation", status == 200 and 'class="tiles"' in page
+      and ("Out of rotation" in page) == bool(down) and all(n in page for n in down), down or status)
 statuses = [r["status"] for r in body["latest"]]
 mine = {r["project_id"]: r["status"] for r in body["latest"] if r["project_id"] in (good, broken)}
 check("the overview lists each project's latest run, failures first",
@@ -359,6 +365,31 @@ retry = admin.get(f"/runs/{body.get('id')}")[1]["run"]
 check("the retry is a new run that points at the failed one", retry["retry_of"] == runs["broken"], retry)
 status, body = admin.post(f"/runs/{runs['good']}/retry")
 check("a successful run cannot be retried", status == 400, body)
+
+print("dbt project, user and role pages:")
+_, body = admin.get(f"/projects/{good}")
+mx = body["matrix"]
+check("a project's page has a matrix of its models and tests by its last runs, oldest first",
+      mx["runs"] and [r["id"] for r in mx["runs"]] == sorted(r["id"] for r in mx["runs"])
+      and any(r["name"] == "customer_totals" and "success" in r["cells"] for r in mx["rows"]), mx["rows"][:2])
+_, body = admin.get(f"/projects/{broken}")
+check("where the broken model shows its error", any(r["name"] == "broken_model" and "error" in r["cells"]
+                                                    for r in body["matrix"]["rows"]), body["matrix"]["rows"][:3])
+_, body = admin.get(f"/projects/{good}?tab=lineage")
+check("its Lineage tab draws the latest run's manifest", body["lineage"] and body["lineage_run"] and not body["lineage_error"],
+      body.get("lineage_error"))
+for tab in ("runs", "schedule", "lineage", "settings", "tokens"):
+    status, page = admin.get(f"/projects/{good}?tab={tab}", html=True)
+    check(f"its {tab} tab renders", status == 200 and 'aria-current="page">' in page, status)
+_, body = admin.get(f"/roles/{builder}")
+check("a role's page shows what it can read and write in the lake",
+      any(t["schema_name"] == "smoke_control" and t["privilege"] == "write" for t in body["reads"]), body["reads"][:2])
+check("and who has it", {m["username"] for m in body["members"]} == {accounts[good], accounts[broken]}, body["members"])
+_, body = admin.get(f"/users/{service_ids[accounts[good]]}")
+check("a user's page shows their roles", body["person"]["roles"] == [builder], body["person"])
+for path in (f"/roles/{builder}", f"/users/{service_ids[accounts[good]]}", "/users/new", "/roles/new", "/projects/new"):
+    status, page = admin.get(path, html=True)
+    check(f"{path} renders", status == 200 and 'id="confirm"' in page, status)
 
 print("CI with tokens:")
 status, body = admin.post(f"/projects/{good}/tokens", name=f"ci-{SUFFIX}", expires_minutes=60)
@@ -413,14 +444,18 @@ check("so is a revoked personal token", status == 401, body)
 
 _, body = admin.get("/lake")
 tables = {(t["schema_name"], t["table_name"]) for t in body["tables"]}
-check("the lake page lists the project's seed table and models",
+check("the old Lake address lands on the Data explorer, which lists the project's seed table and models",
       {("smoke_control", "raw_orders"), ("smoke_control", "customer_totals")} <= tables, sorted(tables)[:6])
-_, body = admin.get("/lake/smoke_control/raw_orders")
-check("the table's snapshots are listed", len(body["snapshots"]) >= 1 and not body["error"], body)
+_, body = admin.get("/data/lake/smoke_control/raw_orders")
+check("the table's snapshots and columns are listed", len(body["snapshots"]) >= 1 and not body["error"]
+      and body["columns"], body)
 status, page = admin.get("/lake/smoke_control/raw_orders", html=True)
-check("the table page renders its snapshots", status == 200 and "tables created" in page, status)
-status, _ = admin.get("/lake/smoke_control/no_such_table")
+check("the old table address opens its History tab", status == 200 and "tables created" in page, status)
+status, _ = admin.get("/data/lake/smoke_control/no_such_table")
 check("an unknown table is a 404", status == 404, status)
+_, body = admin.get("/data/lake/smoke_control/customer_totals?tab=lineage")
+check("a model's lineage comes from the latest run that built it",
+      any(n["name"] == "stg_orders" for n in (body.get("lineage") or {}).get("upstream", [])), body.get("lineage") or body)
 
 _, body = admin.get("/settings")
 quack_version = (body["quack"].get("version") or [{}])[0].get("v", "")
@@ -440,6 +475,11 @@ check("Settings shows the backup schedule and the last backup",
       {"schedule", "last"} <= set(body["backup"]) and body["errors"] == [], (body["backup"], body["errors"]))
 status, page = admin.get("/settings", html=True)
 check("the Settings page renders", status == 200 and "lock_configuration" in page, status)
+for path, form in [("/projects/new", 'action="/projects"'), ("/schedules/new", "<h1>Add a schedule</h1>"),
+                   ("/users/new", 'action="/invites"'), ("/roles/new", 'action="/roles"'), ("/tokens/new", 'action="/tokens"'),
+                   ("/connectors/new", 'action="/connectors"')]:
+    status, page = admin.get(path, html=True)
+    check(f"{path} renders its form", status == 200 and form in page, status)
 _, body = admin.get("/connect")
 check("Connect gives the Flight SQL address of the panel's own host", body.get("uri") == "grpc+tls://" +
       urllib.parse.urlsplit(URL).netloc, body)
@@ -534,7 +574,9 @@ check("the users page lists invites and their state",
 print("Viewer:")
 viewer = Browser()
 viewer.sign_in(f"viewer-{SUFFIX}", viewer_pw)
-for path in ("/", "/workers", "/projects", "/runs", f"/runs/{runs['broken']}", "/lake", "/lake/smoke_control/raw_orders"):
+for path in ("/", "/workers", "/projects", f"/projects/{good}", f"/projects/{good}?tab=lineage", "/runs",
+             f"/runs/{runs['broken']}", "/data", "/data/lake",
+             "/data/lake/smoke_control/raw_orders?tab=permissions", "/lake", "/catalog"):
     status, _ = viewer.get(path)
     check(f"the viewer can read {path}", status == 200, status)
 attempts = [
@@ -561,10 +603,13 @@ status, body = viewer.get(f"/runs/{runs['broken']}")
 check("the viewer sees the run but not its log", status == 200 and body["run"]["log"] is None, body["run"].get("log"))
 status, body = viewer.get(f"/runs/{runs['broken']}/artifacts/run.log")
 check("the viewer cannot read the artifacts of a project they can't see", status == 403, body)
+_, body = viewer.get(f"/projects/{good}?tab=lineage")
+check("nor its lineage, which shows its SQL", not body["visible"] and "lineage" not in body, body.get("visible"))
 for label, path, form in attempts:
     status, body = viewer.post(path, **form)
     check(f"the viewer cannot {label}", status == 403, body)
-for path in ("/users", "/audit", "/roles", "/tokens", "/settings", "/queries", "/connectors", "/connect"):
+for path in ("/users", "/audit", "/roles", "/tokens", "/settings", "/queries", "/connectors", "/connect",
+             f"/users/{viewer_id}", f"/roles/{builder}", f"/projects/{good}?tab=tokens"):
     status, _ = viewer.get(path)
     check(f"the viewer cannot open {path}", status == 403, status)
 
@@ -598,6 +643,47 @@ check("the connector is listed with its options", listed.get(pg_name, {}).get("o
       listed.get(pg_name))
 check("its password is stored but never shown", listed.get(pg_name, {}).get("has_secret") is True
       and pg_password not in json.dumps(body), listed.get(pg_name))
+check("it mounts every table its login reads until some are picked", listed.get(pg_name, {}).get("tables", 0) is None,
+      listed.get(pg_name))
+status, body = admin.get(f"/connectors/{cid}/tables")
+check("browsing a source that can't be reached says why", status == 200 and body.get("error") and body["tables"] == [], body)
+for label, form in (("a table that isn't [schema, table]", {"mode": "picked", "table": ['["public"]']}),
+                    ("a table that isn't JSON", {"mode": "picked", "table": ["public.orders"]}),
+                    ("a name too long for PostgreSQL", {"mode": "picked", "table": [json.dumps(["public", "x" * 64])]})):
+    status, body = admin.post(f"/connectors/{cid}/tables", **form)
+    check(f"picking {label} is refused", status == 400, body)
+status, body = admin.post(f"/connectors/{cid}/tables", mode="picked",
+                          table=['["public","orders"]', '["public","orders"]', '["hr","pay"]'])
+check("picking tables is saved", status == 200, body)
+_, body = admin.get("/connectors")
+check("each once", {c["name"]: c for c in body["connectors"]}[pg_name]["tables"] == [["hr", "pay"], ["public", "orders"]],
+      {c["name"]: c for c in body["connectors"]}[pg_name])
+status, _ = viewer.get(f"/connectors/{cid}/tables")
+check("the viewer cannot browse a source", status == 403, status)
+status, body = viewer.post(f"/connectors/{cid}/tables", mode="all")
+check("or pick its tables", status == 403, body)
+_, body = admin.get("/catalog")
+mine = {c["name"]: c for c in body["sources"]}.get(pg_name, {})
+check("the catalog shows a connector manager the source, its tables and the last browse",
+      mine.get("readable") is True and mine.get("check_error") and mine.get("picked") is True, mine)
+status, body = viewer.get("/catalog")
+theirs = {c["name"]: c for c in body.get("sources", [])}.get(pg_name, {})
+check("the viewer finds the source in the catalog, with the roles that read it but no tables",
+      status == 200 and theirs.get("readable") is False and theirs.get("tables") == [] and theirs.get("roles") == [], theirs)
+check("and nothing of where or as whom it connects", "db.example.internal" not in json.dumps(body)
+      and '"reader"' not in json.dumps(theirs) and "check_error" not in theirs, theirs)
+if os.environ.get("GATEWAY_PG_DSN"):  # Compose: a real login to browse with
+    from psycopg.conninfo import conninfo_to_dict
+    gw = conninfo_to_dict(os.environ["GATEWAY_PG_DSN"])
+    status, body = admin.post("/connectors", name=f"smoke_real_{SUFFIX}", type="postgres", role="source",
+                              **{"postgres.host": gw["host"], "postgres.database": gw["dbname"],
+                                 "postgres.user": gw["user"], "postgres.password": gw["password"]})
+    real = body.get("id")
+    status, body = admin.get(f"/connectors/{real}/tables")
+    check("browsing with a real login lists only tables it may read whole: none for the gateway's",
+          status == 200 and body.get("error") is None and body.get("tables") == [], body)
+    check("and never shows its password", gw["password"] not in json.dumps(body))
+    admin.post(f"/connectors/{real}/delete")
 status, body = admin.post(f"/connectors/{cid}", role="destination", enabled="false",
                           **{"postgres.host": "db2.example.internal", "postgres.database": "serving",
                              "postgres.user": "writer", "postgres.password": ""})
@@ -616,7 +702,8 @@ check("and gone", pg_name not in {c["name"] for c in body["connectors"]})
 _, body = admin.get("/audit")
 mine = [(e["action"], e["target"]) for e in body["entries"] if e["target"] == pg_name]
 check("adding, editing and deleting it are logged",
-      {("connector.create", pg_name), ("connector.update", pg_name), ("connector.delete", pg_name)} <= set(mine), mine)
+      {("connector.create", pg_name), ("connector.tables", pg_name), ("connector.update", pg_name),
+       ("connector.delete", pg_name)} <= set(mine), mine)
 check("the audit log never holds the password", pg_password not in json.dumps(body))
 
 print("Audit log:")
@@ -633,6 +720,14 @@ check("invite links are logged when made, used and revoked",
        (f"sec-{SUFFIX}", "invite.revoke", f"revoked-{SUFFIX}")} <= set(entries))
 check("each accepted push is logged", entries.count(("webhook", "run.queue", f"shop-{SUFFIX}")) == 2,
       [e for e in entries if e[0] == "webhook"][:3])
+_, body = admin.get("/audit?action=invite")
+check("the audit log filters by kind of action", body["entries"] and all(e["action"].startswith("invite.") for e in body["entries"]),
+      {e["action"] for e in body["entries"]})
+_, body = admin.get(f"/audit?action=run.queue&target=shop-{SUFFIX}")
+check("and by target, linking each to its page", body["entries"] and all(
+      e["action"] == "run.queue" and e["href"] == f"/projects/{good}" for e in body["entries"]), body["entries"][:2])
+_, body = admin.get(f"/audit?actor=nobody-{SUFFIX}")
+check("a filter that matches nothing finds nothing", body["entries"] == [], body["entries"][:1])
 
 print("Phase 4: a read-only user through the gateway:")
 reader = f"reader_{SUFFIX}"
@@ -736,6 +831,18 @@ works("a ticket the client made up runs as a checked statement",
       lambda: forged(token, "SELECT count(*) AS n FROM lake.smoke_control.raw_orders"), lambda got: got[0]["n"] > 0)
 refused("a made-up ticket for an ungranted table is refused",
         lambda: forged(token, "SELECT * FROM lake.smoke_control_broken.raw_orders"), "no read grant")
+
+print("Data explorer:")
+_, body = analyst.get("/data/lake/smoke_control/raw_orders?tab=preview")
+check("a granted table's preview runs as the user", body.get("readable") and body["columns"] and not body["preview_error"]
+      and (body.get("preview") or {}).get("rows"), body)
+_, body = analyst.get("/data/lake/smoke_control_broken/raw_orders?tab=preview")
+check("an ungranted table shows no columns, and its preview is refused by the coordinator",
+      body.get("readable") is False and body["columns"] == [] and "no read grant" in (body["preview_error"] or ""), body)
+_, body = analyst.get("/data")
+shown = {(c["schema"], c["table"]) for c in body.get("columns", []) if c["catalog"] == "lake"}
+check("⌘K's columns are only those of tables the user may read",
+      ("smoke_control", "raw_orders") in shown and not any(s == "smoke_control_broken" for s, _ in shown), sorted(shown)[:4])
 
 print("Queries page:")
 status, body = analyst.post("/queries", sql="SELECT count(*) AS n FROM lake.smoke_control.raw_orders")
@@ -858,8 +965,8 @@ if len(up) > 1:  # Compose runs two Quack servers; a kind install may run one
         check("a second statement goes to the other Quack server, the one with more free slots",
               found[0]["quack"] != found[1]["quack"], found)
 check("and a dbt worker that is up", any(w["up"] for w in body["dbt_workers"]), body["dbt_workers"])
-status, page = analyst.get("/workers", html=True)
-check("the page renders", status == 200 and "<h2>Running statements</h2>" in page and ">Kill</button>" in page, status)
+status, page = analyst.get("/workers?tab=queries", html=True)
+check("the page renders", status == 200 and ">Running queries</h2>" in page and ">Kill</button>" in page, status)
 _, body = viewer.get("/workers")
 check("another user sees the workers but not the statements", body["gateways"] and not body["queries"], body["queries"])
 other_pw = secrets.token_urlsafe(12)
@@ -894,6 +1001,39 @@ for _ in range(15):  # killed statements must free their query slots, not hold t
 check("and their gateways' query slots are free again", not busy, busy)
 hist = history(analyst, lambda h: any(e["sql"] == SLOW for e in h))
 check("the history records the kills", any(e["sql"] == SLOW and "killed by" in (e["error"] or "") for e in hist), hist[:1])
+killed = next((e for e in hist if e["sql"] == SLOW), {})
+check("and the worker each ran on", bool(killed.get("quack")), killed)
+status, body = analyst.get(f"/queries/{killed.get('id')}")
+check("a query's own page shows it whole", status == 200 and body["query"]["sql"] == SLOW and body["query"]["quack"], body)
+status, _ = other.get(f"/queries/{killed.get('id')}")
+check("but not to another user", status == 404, status)
+_, body = analyst.get("/queries?outcome=failed")
+check("the history filters by outcome", body["history"] and all(h["error"] and not h["refused"] for h in body["history"]),
+      body["history"][:2])
+_, body = analyst.get(f"/queries?worker={killed.get('quack')}")
+check("and by worker", body["history"] and all(h["quack"] == killed.get("quack") for h in body["history"]), body["history"][:2])
+
+print("Queries page editor:")
+status, body = analyst.post("/queries/run", sql="SELECT 42 AS answer")
+check("the editor's run returns the result alone", status == 200 and body["result"]["rows"] == [[42]] and "history" not in body, body)
+PANEL_SLOW = "SELECT max(hash(i)) + 1 FROM range(1000000000000) t(i)"
+ran = []
+threading.Thread(target=lambda: ran.append(analyst.post("/queries/run", sql=PANEL_SLOW)), daemon=True).start()
+for _ in range(20):  # its coordinator reports it within two seconds of starting
+    status, body = analyst.post("/queries/cancel", sql=PANEL_SLOW)
+    if status == 200:
+        break
+    time.sleep(1)
+check("Cancel finds the user's running query", status == 200 and body["cancelled"] >= 1, body)
+for _ in range(20):
+    if ran:
+        break
+    time.sleep(1)
+check("and ends it, naming who cancelled it", ran and f"killed by analyst-{SUFFIX}" in (ran[0][1].get("error") or ""), ran or "still running")
+status, _ = other.post("/queries/cancel", sql=PANEL_SLOW)
+check("another user's Cancel finds nothing", status == 404, status)
+status, page = analyst.get("/vendor/codemirror-5.65.21.js", html=True)
+check("the editor's library is served", status == 200 and "CodeMirror" in page[:2000], status)
 works("the gateway runs statements again afterwards", lambda: sql(token, "SELECT 1 AS x"), lambda got: got == [{"x": 1}])
 
 status, body = analyst.post(f"/tokens/{token_id}/revoke")
@@ -1019,6 +1159,8 @@ if GATEWAY_PG_DSN:
             "permission denied")
     refused("or read connectors and their secrets", lambda: as_gateway("SELECT name, secret FROM control.connectors"),
             "permission denied")
+    works("but reads which connectors are enabled and the tables picked in each", lambda: as_gateway(
+        "SELECT name, role, enabled, tables FROM control.connectors"))
     refused("or change tokens beyond their last use", lambda: as_gateway("UPDATE control.api_tokens SET name = 'x'"),
             "permission denied")
     refused("or delete from the statement log", lambda: as_gateway("DELETE FROM control.statement_log"),

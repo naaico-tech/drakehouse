@@ -6,13 +6,20 @@
 // their turn, in order, for up to wait.
 //
 // Each query goes to the server with the fewest pinned dbt models (see pin.go), then the most free
-// slots, so load spreads and a busy server gets new work last. Only servers that answer, run the
-// gateway's DuckDB version and have the lake attached are in rotation. A server the gateway can't reach leaves rotation until check finds it back;
+// slots, then the least working memory, so load spreads and a busy server gets new work last.
+// Free slots count only this gateway's statements; working memory, from check, also shows what
+// other gateways run there. A statement over lake tables another statement read recently goes
+// back to that server while at least half its slots are free, so its file cache stays warm (see
+// warm); busier, it is placed like any other. Long statements (see runs) and
+// pinned models together hold at most one fewer slots than a server has, so short statements,
+// such as dashboards', never wait behind them all. Only servers that answer, run the
+// gateway's DuckDB version, have the lake attached and aren't shutting down are in rotation. A server the gateway can't reach leaves rotation until check finds it back;
 // queries go to the others, and fail UNAVAILABLE only while none answers.
 package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -34,6 +41,8 @@ type quackServer struct {
 	free    []*slot
 	down    bool
 	pins    int            // dbt models pinned to it now
+	long    int            // long statements running on it now
+	working int64          // memory its running statements use, without caches; from check
 	models  int64          // dbt models pinned to it since the gateway started
 	figures map[string]any // its version, limits and memory in use, or why it can't be reached; from check
 }
@@ -41,13 +50,25 @@ type quackServer struct {
 // A slot's db is nil once its Quack connection is lost (or before it was ever made): the next
 // query to take it opens a new instance.
 type slot struct {
-	srv *quackServer
-	db  *sql.DB
+	srv  *quackServer
+	db   *sql.DB
+	long bool // taken for a long statement; guarded by pool.mu
 }
 
+// use is what a slot is taken for: a short statement, a long one, or a pinned model's BEGIN (see
+// pin.go). Long statements and pins together stay under heavyCap.
+type use int
+
+const (
+	useShort use = iota
+	useLong
+	usePin
+)
+
 type waiter struct {
-	ch  chan *slot
-	pin bool // for a pinned model's BEGIN (see pin.go)
+	ch   chan *slot
+	u    use
+	near *quackServer // see take
 }
 
 type pool struct {
@@ -99,23 +120,68 @@ func newPool(servers []*quackServer, wait time.Duration) *pool {
 	return p
 }
 
-// pinCap is how many models a server may have pinned: one slot fewer than it has, so a dbt run
-// can't hold every slot while other clients' statements wait.
-func pinCap(srv *quackServer) int { return max(1, srv.slots-1) }
+// warm remembers which server last ran a statement over each lake table, by table name, so the
+// next statement over that table can go where its files are likely in DuckDB's file cache. Each
+// gateway keeps its own.
+var warm = keyed[*quackServer]{m: map[[32]byte]*quackServer{}}
 
-// take pops a free slot of the up server with the fewest pinned models, then the most free slots,
-// or returns nil. A slot for a pin counts as pinned at once, and only below pinCap. Caller holds mu.
-func (p *pool) take(pin bool) *slot {
+// warmFor returns the server that last read one of the tables statement key reads, as the grant
+// check cache knows them, or nil.
+func warmFor(key [32]byte) *quackServer {
+	c, ok := checks.get(key)
+	if !ok {
+		return nil
+	}
+	for _, r := range c.reads {
+		if srv, ok := warm.get(sha256.Sum256([]byte(dotted(r)))); ok {
+			return srv
+		}
+	}
+	return nil
+}
+
+// ranOn notes srv as warm for the tables statement key reads.
+func ranOn(key [32]byte, srv *quackServer) {
+	if c, ok := checks.get(key); ok {
+		for _, r := range c.reads {
+			warm.put(sha256.Sum256([]byte(dotted(r))), srv)
+		}
+	}
+}
+
+// runs remembers how long each statement last held its slot, by statement text, so one that took
+// limit or more takes a slot for long work next time (see heavyCap). A statement seen for the first
+// time is short; limit 0 makes every statement short.
+var runs = runTimes{keyed: keyed[time.Duration]{m: map[[32]byte]time.Duration{}}, limit: time.Second}
+
+type runTimes struct {
+	keyed[time.Duration]
+	limit time.Duration
+}
+
+func (r *runTimes) use(k [32]byte) use {
+	if d, ok := r.get(k); ok && r.limit > 0 && d >= r.limit {
+		return useLong
+	}
+	return useShort
+}
+
+// heavyCap is how many pinned models and long statements a server may hold together: one slot
+// fewer than it has, so a dbt run or a batch of big scans can't take every slot while short
+// statements wait.
+func heavyCap(srv *quackServer) int { return max(1, srv.slots-1) }
+
+// take pops a free slot of near, if it is up with at least half its slots free, or else of the
+// up server with the fewest pinned models, then the most free slots, or returns nil. A slot for a
+// pin or a long statement counts at once, and only below heavyCap. Caller holds mu.
+func (p *pool) take(u use, near *quackServer) *slot {
 	var best *quackServer
-	for i := range p.servers {
-		srv := p.servers[(p.next+i)%len(p.servers)]
-		if pin && srv.pins >= pinCap(srv) {
-			continue
-		}
-		if !srv.down && len(srv.free) > 0 && (best == nil || srv.pins < best.pins ||
-			srv.pins == best.pins && len(srv.free) > len(best.free)) {
-			best = srv
-		}
+	if near != nil && !near.down && 2*len(near.free) >= near.slots && len(near.free) > 0 &&
+		(u == useShort || near.pins+near.long < heavyCap(near)) {
+		best = near
+	}
+	if best == nil {
+		best = p.leastBusy(u)
 	}
 	if best == nil {
 		return nil
@@ -123,18 +189,40 @@ func (p *pool) take(pin bool) *slot {
 	p.next = (p.next + 1) % len(p.servers)
 	s := best.free[len(best.free)-1]
 	best.free = best.free[:len(best.free)-1]
-	if pin {
+	switch u {
+	case usePin:
 		best.pins++
 		best.models++
+	case useLong:
+		best.long++
+		s.long = true
 	}
 	return s
 }
 
-// handOut gives free slots to waiting queries, oldest first, passing over a pin that no server
-// may take now. Caller holds mu.
+// leastBusy returns the up server with a free slot for u that has the fewest pinned models, then
+// the most free slots, then the least working memory; ties take turns. Caller holds mu.
+func (p *pool) leastBusy(u use) *quackServer {
+	var best *quackServer
+	for i := range p.servers {
+		srv := p.servers[(p.next+i)%len(p.servers)]
+		if u != useShort && srv.pins+srv.long >= heavyCap(srv) {
+			continue
+		}
+		if !srv.down && len(srv.free) > 0 && (best == nil || srv.pins < best.pins ||
+			srv.pins == best.pins && (len(srv.free) > len(best.free) ||
+				len(srv.free) == len(best.free) && srv.working < best.working)) {
+			best = srv
+		}
+	}
+	return best
+}
+
+// handOut gives free slots to waiting queries, oldest first, passing over a pin or long statement
+// that no server may take now. Caller holds mu.
 func (p *pool) handOut() {
 	for i := 0; i < len(p.waiters); {
-		s := p.take(p.waiters[i].pin)
+		s := p.take(p.waiters[i].u, p.waiters[i].near)
 		if s == nil {
 			i++
 			continue
@@ -155,12 +243,17 @@ func (p *pool) anyUp() bool {
 
 // acquire takes a slot, or fails with RESOURCE_EXHAUSTED after waiting too long, UNAVAILABLE if
 // no server is up, or the context's error if the client gives up first. Hand it back with release.
-func (p *pool) acquire(ctx context.Context) (*slot, error) { return p.acquireFor(ctx, false) }
+func (p *pool) acquire(ctx context.Context) (*slot, error) { return p.acquireFor(ctx, useShort) }
 
-// acquireFor is acquire, for a pinned model's BEGIN if pin; hand that slot back with unpin.
-func (p *pool) acquireFor(ctx context.Context, pin bool) (*slot, error) {
+// acquireFor is acquire, for use u; hand a pin's slot back with unpin.
+func (p *pool) acquireFor(ctx context.Context, u use) (*slot, error) {
+	return p.acquireNear(ctx, u, nil)
+}
+
+// acquireNear is acquireFor, preferring near (see take).
+func (p *pool) acquireNear(ctx context.Context, u use, near *quackServer) (*slot, error) {
 	p.mu.Lock()
-	if s := p.take(pin); s != nil {
+	if s := p.take(u, near); s != nil {
 		p.mu.Unlock()
 		stats.waited(0)
 		return s, nil
@@ -170,7 +263,7 @@ func (p *pool) acquireFor(ctx context.Context, pin bool) (*slot, error) {
 		return nil, errNoServer
 	}
 	w := make(chan *slot, 1)
-	p.waiters = append(p.waiters, waiter{w, pin})
+	p.waiters = append(p.waiters, waiter{w, u, near})
 	p.mu.Unlock()
 
 	start := time.Now()
@@ -200,7 +293,7 @@ func (p *pool) acquireFor(ctx context.Context, pin bool) (*slot, error) {
 	}
 	p.mu.Unlock()
 	if w != nil { // a slot was handed over just as it gave up
-		if s := <-w; s != nil && pin {
+		if s := <-w; s != nil && u == usePin {
 			p.unpin(s)
 		} else if s != nil {
 			p.release(s)
@@ -212,6 +305,10 @@ func (p *pool) acquireFor(ctx context.Context, pin bool) (*slot, error) {
 // release hands a slot back, to the oldest waiting query if there is one.
 func (p *pool) release(s *slot) {
 	p.mu.Lock()
+	if s.long {
+		s.srv.long--
+		s.long = false
+	}
 	s.srv.free = append(s.srv.free, s)
 	p.handOut()
 	p.mu.Unlock()
@@ -327,6 +424,9 @@ func (p *pool) check(ctx context.Context) {
 		}
 		p.mu.Lock()
 		srv.figures = fig
+		if w, ok := fig["working_bytes"].(int64); ok {
+			srv.working = w
+		}
 		p.checked = true
 		p.mu.Unlock()
 		p.setDown(srv, err != nil, err)
@@ -343,19 +443,26 @@ func (s *slot) probe(ctx context.Context) (map[string]any, error) {
 	}
 	defer disconnect(conn)
 	var version, limit string
-	var threads, memory, spill int64
-	var lake bool
+	var threads, memory, working, spill int64
+	var lake, draining bool
 	err = conn.QueryRowContext(ctx, "SELECT version(), current_setting('memory_limit'), current_setting('threads')::BIGINT, "+
 		"(SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()), "+
+		// what running statements use: the file and metadata caches fill memory on an idle server too
+		"(SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory() WHERE tag NOT IN ('EXTERNAL_FILE_CACHE', 'OBJECT_CACHE')), "+
 		"(SELECT coalesce(sum(temporary_storage_bytes), 0)::BIGINT FROM duckdb_memory()), "+
-		"EXISTS (SELECT 1 FROM duckdb_databases() WHERE database_name = 'lake')").
-		Scan(&version, &limit, &threads, &memory, &spill, &lake)
+		"EXISTS (SELECT 1 FROM duckdb_databases() WHERE database_name = 'lake'), "+
+		// made when the server is stopping (see quack/server.py): it finishes what runs, takes nothing new
+		"EXISTS (SELECT 1 FROM duckdb_tables() WHERE database_name = 'memory' AND schema_name = 'main' AND table_name = 'draining')").
+		Scan(&version, &limit, &threads, &memory, &working, &spill, &lake, &draining)
 	if err != nil {
 		return map[string]any{"error": err.Error()}, err
 	}
-	fig := map[string]any{"version": version, "memory_limit": limit, "threads": threads, "memory_bytes": memory, "spill_bytes": spill}
+	fig := map[string]any{"version": version, "memory_limit": limit, "threads": threads, "memory_bytes": memory,
+		"working_bytes": working, "spill_bytes": spill}
 	// A model must see what the models before it wrote, wherever they ran: only the lake is shared.
 	switch {
+	case draining:
+		err = errors.New("it is shutting down")
 	case !lake:
 		err = errors.New("it has no lake attached")
 	case localVersion != "" && version != localVersion:
