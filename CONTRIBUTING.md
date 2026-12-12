@@ -10,7 +10,7 @@ If you haven't contributed to Limnos before:
 
 1. Look for issues labelled [`good first issue`](https://github.com/naaico-tech/limnos/labels/good%20first%20issue). Each one says what to change, which files, and what "done" looks like.
 2. Comment on the issue to say you'd like to take it. A maintainer will confirm, and answer questions there.
-3. Docs-only changes, the cron parser's self-check (`python3 control/cron.py`) and the gateway's Go unit tests don't need the full Docker stack. The gateway tests still need Go and a C compiler. Changes to how the services behave usually do (see [Running the tests](#running-the-tests)).
+3. Docs-only changes, the cron parser's tests (`python3 -m unittest control/test_cron.py`) and the gateway's Go unit tests don't need the full Docker stack. The gateway tests still need Go and a C compiler. Changes to how the services behave usually do (see [Running the tests](#running-the-tests)).
 4. Open a draft pull request early if you'd like feedback before the change is finished.
 
 ## Ways to help
@@ -77,7 +77,7 @@ Use the same variables for every later `make` command in that shell, including `
 
 ## Running the tests
 
-Run the checks that cover what you changed. The `make` targets run in containers. The Go tests, `ruff` and `helm lint` run on your machine, with the tools listed above. `python3 control/cron.py` needs only Python 3. Pull requests run every row marked yes.
+Run the checks that cover what you changed. The `make` targets run in containers. The Go tests, `ruff` and `helm lint` run on your machine, with the tools listed above. `python3 -m unittest control/test_cron.py` needs only Python 3.11 or later. Pull requests run every row marked yes.
 
 | Command | What it checks | Needs | Runs on pull requests |
 |---|---|---|---|
@@ -86,7 +86,7 @@ Run the checks that cover what you changed. The `make` targets run in containers
 | `make control-smoke` | Admin panel and API, CI tokens, roles, and per-user access through the gateway | `make up` | yes |
 | `go test -tags duckdb_arrow ./...` (in `gateway/`) | Gateway unit tests, including the grant checks against real DuckDB plans | Go | yes |
 | `ruff check .` | Python lint | ruff | yes |
-| `python3 control/cron.py` | The cron parser's self-check | Python 3 | yes, inside the control image build |
+| `python3 -m unittest control/test_cron.py` | The cron parser's tests | Python 3.11+ | yes, in the lint job and the control image build |
 | `helm lint deploy/helm/limnos` | Chart lint; CI also renders it with production and trial values | helm | yes |
 | `make dbt-gateway-smoke` | The `dbt-limnos` adapter building the sample project from outside the stack | `make up` | no |
 | `make dbt-distributed-test` | One dbt run spread over two Quack servers, including a server killed mid-run | `make up` | no |

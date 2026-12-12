@@ -45,6 +45,7 @@ jobs:
 
       - run: pipx run ruff==0.15.12 check .
       - run: python3 control/check_templates.py
+      - run: python3 -m unittest control/test_cron.py
       - run: helm lint deploy/helm/limnos -f deploy/helm/limnos/values-trial.yaml
       - name: Render the chart with production and trial values
         run: |
