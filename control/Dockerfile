@@ -8,9 +8,9 @@ RUN pip install --no-cache-dir fastapi==0.165.2 uvicorn==0.55.0 jinja2==3.1.6 py
 
 USER control
 WORKDIR /app
-COPY --chown=control app.py auth.py cron.py db.py web.py ./
+COPY --chown=control app.py auth.py cron.py db.py test_cron.py web.py ./
 COPY --chown=control routes routes
 COPY --chown=control templates templates
-RUN python cron.py
+RUN python -m unittest test_cron
 EXPOSE 8080
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
