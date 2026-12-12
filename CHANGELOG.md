@@ -4,7 +4,9 @@ All notable changes to Limnos are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
-The first release, 0.1.0, will contain:
+## [0.1.0] - 2026-12-12
+
+The first release. It contains:
 
 - **Gateway:** an Arrow Flight SQL server that checks every statement against the caller's table grants, spreads statements over its Quack servers by free query slots, queues the rest, and takes unreachable servers out of rotation.
   - Routing keeps a slot free for short statements while long ones run, breaks ties by the memory running statements use, and sends a statement back to the server that last read its tables.
@@ -27,3 +29,6 @@ Known limits and upgrade notes:
 
 - A Quack server short on memory fails a statement with an Out of Memory error; the gateway doesn't hold statements back by memory.
 - The Compose stack's development CA is replaced once if it lacks key usage, which Python 3.13 and later require: run `make ca` again afterwards to give clients the new certificate.
+
+[Unreleased]: https://github.com/naaico-tech/limnos/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/naaico-tech/limnos/releases/tag/v0.1.0
