@@ -4,8 +4,15 @@
 # shortcut: one long-lived dev CA; production installs bring their own certificates (Helm Secrets or cert-manager).
 set -eu
 cd /tls
+# Python 3.13+ and other strict verifiers refuse a CA without key usage, as this script made before:
+# replace such a CA, and reissue the certificates it signed (clients then need `make ca` again).
+if [ -f ca.pem ] && ! openssl x509 -in ca.pem -noout -ext keyUsage 2>/dev/null | grep -q "Certificate Sign"; then
+  echo "replacing a development CA that has no key usage"
+  rm -f ca.pem ca.key ca.srl ./*.san
+fi
 if [ ! -f ca.pem ]; then
-  openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 365 -subj "/CN=limnos-dev-ca"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 365 -subj "/CN=limnos-dev-ca" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign"
   chmod 600 ca.key
   chmod 644 ca.pem
 fi
@@ -17,7 +24,7 @@ issue() {
     return
   fi
   openssl req -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.csr" -subj "/CN=$2"
-  printf 'subjectAltName=%s\n' "$3" > "$1.cnf"
+  printf 'subjectAltName=%s\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' "$3" > "$1.cnf"
   openssl x509 -req -in "$1.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -out "$1.pem" -days 365 -extfile "$1.cnf"
   rm "$1.csr" "$1.cnf"
   chmod 600 "$1.key"
