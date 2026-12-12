@@ -41,10 +41,10 @@ cur.execute("SELECT count(*) FROM lake.my_schema.my_table")
 print(cur.fetchall())
 ```
 
-**JDBC tools (DBeaver, DataGrip).** Use the Arrow Flight SQL JDBC driver (`org.apache.arrow:flight-sql-jdbc-driver`). Put your token in the `token` driver property, not in the URL:
+**JDBC tools (DBeaver, DataGrip).** Use the Arrow Flight SQL JDBC driver (`org.apache.arrow:flight-sql-jdbc-driver`). Put your token in the `token` driver property, not in the URL, and give `tlsRootCerts` the full path of `deploy/compose/ca.pem` from `make ca` (the driver reads a relative path from the tool's own working directory):
 
 ```text
-jdbc:arrow-flight-sql://localhost:8443/?useEncryption=true&tlsRootCerts=deploy/compose/ca.pem
+jdbc:arrow-flight-sql://localhost:8443/?useEncryption=true&tlsRootCerts=/path/to/limnos/deploy/compose/ca.pem
 ```
 
 For a non-development deployment, replace `localhost:8443` with your gateway host and port, and point `tlsRootCerts` at your CA certificate (or omit it if using a public authority). For dbt, see [dbt from outside Limnos (prototype)](dbt.md#dbt-from-outside-limnos-prototype).
