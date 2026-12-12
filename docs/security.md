@@ -41,6 +41,14 @@ cur.execute("SELECT count(*) FROM lake.my_schema.my_table")
 print(cur.fetchall())
 ```
 
+**JDBC tools (DBeaver, DataGrip).** Use the Arrow Flight SQL JDBC driver (`org.apache.arrow:flight-sql-jdbc-driver`). Put your token in the `token` driver property, not in the URL, and give `tlsRootCerts` the full path of `deploy/compose/ca.pem` from `make ca` (the driver reads a relative path from the tool's own working directory):
+
+```text
+jdbc:arrow-flight-sql://localhost:8443/?useEncryption=true&tlsRootCerts=/path/to/limnos/deploy/compose/ca.pem
+```
+
+For a non-development deployment, replace `localhost:8443` with your gateway host and port, and point `tlsRootCerts` at your CA certificate (or omit it if using a public authority). For dbt, see [dbt from outside Limnos (prototype)](dbt.md#dbt-from-outside-limnos-prototype).
+
 ## How the gateway enforces grants
 
 - **Token lookup.** The gateway reads tokens, users, roles and grants straight from the control plane's tables in the catalog database (`PG_DSN`), with a PostgreSQL login of its own, `limnos_gateway`. The control plane creates that role at start-up, or updates its password, and grants it only what the gateway needs: reading those tables (not users' password hashes), recording when tokens were last used, writing the statement log, and reporting its status and taking kills for the Workers page. It has no access to the lake's catalog or anything else. Compose takes its password from `GATEWAY_PG_PASSWORD` in `.env`; the Helm chart generates one. Creating the role needs a catalog login that may create roles; with one that can't, create `limnos_gateway` yourself with that password, and the control plane only grants it. The gateway does not call the control plane, so SQL clients keep working while the panel is down or being upgraded, and no internal API or service credential is needed between the two. A token's user and grants are cached for 30 seconds: a revoked token, a disabled user or a removed grant stops working within that time.

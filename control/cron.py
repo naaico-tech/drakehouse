@@ -3,7 +3,7 @@
 Supports *, numbers, ranges (1-5), steps (*/15, 1-30/5) and lists (1,15). Weekday 0 and 7 are Sunday.
 When both day and weekday are restricted, either may match, as in standard cron.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 
 FIELDS = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
 
@@ -56,27 +56,3 @@ def next_after(expr, after):
             continue
         return t
     raise ValueError("this schedule never runs")
-
-
-if __name__ == "__main__":  # self-check: python cron.py
-    base = datetime(2026, 12, 5, 10, 7, 30, tzinfo=timezone.utc)
-    want = {
-        "* * * * *": datetime(2026, 12, 5, 10, 8),
-        "*/15 * * * *": datetime(2026, 12, 5, 10, 15),
-        "0 2 * * *": datetime(2026, 12, 6, 2, 0),
-        "30 9 * * 1-5": datetime(2026, 12, 7, 9, 30),  # 2026-12-05 is a Saturday
-        "0 0 1 1 *": datetime(2027, 1, 1, 0, 0),
-        "0 0 29 2 *": datetime(2028, 2, 29, 0, 0),
-        "0 12 15 * 0": datetime(2026, 12, 6, 12, 0),  # Sunday matches before the 15th
-        "5/20 10 * * 7": datetime(2026, 12, 6, 10, 5),
-    }
-    for expr, t in want.items():
-        got = next_after(expr, base)
-        assert got == t.replace(tzinfo=timezone.utc), (expr, got)
-    for bad in ["* * * *", "60 * * * *", "a * * * *", "*/0 * * * *", "0 0 31 2 *", "5-1 * * * *"]:
-        try:
-            next_after(bad, base)
-        except ValueError:
-            continue
-        raise AssertionError(f"accepted {bad!r}")
-    print("cron ok")

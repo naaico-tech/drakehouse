@@ -54,7 +54,27 @@ The Quack server's figures are read through a free query slot every ten seconds;
 
 ## Metrics
 
-Each gateway serves Prometheus metrics on port 9090 at `/metrics` (on Kubernetes through the `<release>-gateway-pods` headless Service): Flight SQL calls by method and gRPC code, refusals by reason (`busy`, `denied`, `unauthenticated`), the time queries waited for a free query slot, and how many slots are free now. They also include `limnos_gateway_quack_up` for each of its Quack servers, the result cache counter above, and the dbt pin gauges in [dbt](dbt.md#one-run-over-several-quack-servers).
+Each gateway serves Prometheus metrics on port 9090 at `/metrics` (on Kubernetes through the `<release>-gateway-pods` headless Service):
+
+| Metric | Type | Labels | What it shows |
+|---|---|---|---|
+| `limnos_gateway_calls_total` | counter | `method`, `code` | Flight SQL calls by method and gRPC status code |
+| `limnos_gateway_refusals_total` | counter | `reason` | Calls refused by reason (`busy`, `denied`, `unauthenticated`) |
+| `limnos_gateway_result_cache_total` | counter | `outcome` | Result cache outcomes (`hit`, `miss`, `stored`, `too_big`, `error`) for statements sent with `x-limnos-cache` |
+| `limnos_gateway_queue_wait_seconds` | histogram | — | Time queries waited for a query slot, including those refused as `busy` |
+| `limnos_gateway_stage_seconds` | histogram | `stage` | Time spent in each stage of a statement (`session`, `check`, `first_result`, `statement`) |
+| `limnos_gateway_queries_waiting` | gauge | — | Queries waiting for a query slot now |
+| `limnos_gateway_query_slots` | gauge | `state` | Query slots on Quack servers in rotation (`total`, `free`) |
+| `limnos_gateway_quack_up` | gauge | `server` | Whether each Quack server is in rotation (`1`) or can't be reached (`0`) |
+| `limnos_gateway_quack_running` | gauge | `server` | Statements running on each Quack server's slots now |
+| `limnos_gateway_quack_memory_bytes` | gauge | `server` | Memory DuckDB uses on each Quack server, at its last check |
+| `limnos_gateway_quack_working_bytes` | gauge | `server` | Memory running statements use on each Quack server, without DuckDB's file and metadata caches |
+| `limnos_gateway_quack_spill_bytes` | gauge | `server` | Temporary storage (spill) DuckDB uses on each Quack server |
+| `limnos_gateway_quack_threads` | gauge | `server` | DuckDB's `threads` setting on each Quack server |
+| `limnos_gateway_models_pinned` | gauge | `server` | dbt models pinned to each Quack server now (see [dbt](dbt.md#one-run-over-several-quack-servers)) |
+| `limnos_gateway_models_total` | counter | `server` | dbt models pinned to each Quack server since the gateway started |
+
+The histograms also export `_bucket` (with `le`), `_sum` and `_count`.
 
 ## Quack restarts and draining
 
