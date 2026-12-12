@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}{{ person.username }}{% endblock %}
+{% block main %}
+{% set u = person %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/users">Users</a> <span aria-hidden="true">›</span> <span aria-current="page">{{ u.username }}</span></nav>
+<div class="page-head"><h1>{{ u.username }}{% if u.disabled %} <span class="badge disabled">disabled</span>{% endif %}</h1>
+  {% if u.id != me.id %}<div class="actions">
+    <form class="inline" method="post" action="/users/{{ u.id }}/{{ 'enable' if u.disabled else 'disable' }}"><button{% if not u.disabled %} data-confirm="Disable {{ u.username }}? They are signed out and their tokens stop working until enabled again."{% endif %}>{{ 'Enable' if u.disabled else 'Disable' }}</button></form>
+    {% if u.kind != 'service' %}<form class="inline" method="post" action="/users/{{ u.id }}/delete"><button data-confirm="Delete the user {{ u.username }}? This can't be undone: their tokens and saved queries go too.">Delete</button></form>{% endif %}
+  </div>{% endif %}</div>
+<dl class="facts">
+  <dt>Kind</dt><dd>{% if u.kind == 'service' %}service account for the project <a href="/projects/{{ u.project_id }}">{{ u.project }}</a>{% else %}person{% endif %}</dd>
+  <dt>Added (UTC)</dt><dd><time>{{ u.created_at.strftime('%Y-%m-%d %H:%M') }}</time></dd>
+  {% if u.must_change_password %}<dt>Password</dt><dd>must be changed at the next sign-in</dd>{% endif %}
+</dl>
+
+<h2>Roles</h2>
+<form method="post" action="/users/{{ u.id }}/roles">
+  <fieldset><legend class="visually-hidden">Roles of {{ u.username }}</legend>
+  {% for r in roles %}
+  <label><input type="checkbox" name="roles" value="{{ r.name }}" {{ 'checked' if r.name in u.roles }}> {{ r.label }}
+    <a href="/roles/{{ r.name }}" class="muted">{{ r.name }}</a></label><br>
+  {% endfor %}
+  </fieldset>
+  <button class="primary">Save roles</button>
+</form>
+<h2>What they can do</h2>
+<p>{% for p in u.permissions %}{{ PERMISSIONS[p] }}{{ ', ' if not loop.last }}{% else %}<span class="muted">Nothing yet: give them a role.</span>{% endfor %}</p>
+<p class="muted">The union of their roles' permissions. What they can read and write in the lake is on each role's page.</p>
+
+<h2>Tokens</h2>
+{% if tokens %}
+<table>
+  <thead><tr><th>Name</th><th>Ends with</th><th>Made (UTC)</th><th>Expires (UTC)</th><th>Last used (UTC)</th></tr></thead>
+  <tbody>{% for t in tokens %}
+  <tr><td>{{ t.name }}{% if t.session %} <span class="muted">this panel's session</span>{% endif %}</td><td><code>…{{ t.hint }}</code></td>
+    <td><time>{{ t.created_at.strftime('%Y-%m-%d %H:%M') }}</time></td>
+    <td>{% if t.expires_at %}<time>{{ t.expires_at.strftime('%Y-%m-%d %H:%M') }}</time>{% if t.expired %} <span class="muted">expired</span>{% endif %}{% else %}never{% endif %}</td>
+    <td>{% if t.last_used_at %}<time>{{ t.last_used_at.strftime('%Y-%m-%d %H:%M') }}</time>{% else %}<span class="muted">never</span>{% endif %}</td></tr>
+  {% endfor %}</tbody>
+</table>
+<p class="muted">Revoke them on the <a href="/tokens">Tokens</a> page.</p>
+{% else %}<p class="muted">No tokens.</p>{% endif %}
+
+{% if 'audit.view' in me.perms %}
+<h2>Recent activity</h2>
+{% if events %}
+<table>
+  <thead><tr><th>When (UTC)</th><th>Who</th><th>What</th><th>Target</th></tr></thead>
+  <tbody>{% for e in events %}
+  <tr><td><time>{{ e.at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td><td>{{ e.actor }}</td><td>{{ e.action }}</td><td>{{ e.target or '' }}</td></tr>
+  {% endfor %}</tbody>
+</table>
+<p class="muted">The latest 50 entries by or about {{ u.username }}. <a href="/audit?actor={{ u.username | urlencode }}">All they did</a> ·
+  <a href="/audit?target={{ u.username | urlencode }}">all done to them</a>.</p>
+{% else %}<p class="muted">Nothing recorded by or about {{ u.username }}.</p>{% endif %}
+{% endif %}
+{% endblock %}

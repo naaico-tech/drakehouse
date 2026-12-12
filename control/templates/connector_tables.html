@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Tables of {{ connector.name }}{% endblock %}
+{% block main %}
+<h1>Tables of <code>{{ connector.name }}</code></h1>
+<p class="muted">What the login <code>{{ connector.options.user }}</code> can read in {{ connector.options.database }}{% if connector.options.schema %},
+schema {{ connector.options.schema }}{% endif %}, listed just now from here with that login. Pick the tables to mount: roles that may read
+<code>{{ connector.name }}</code> (on the <a href="/roles">Roles</a> page) can then read only those, through the coordinator. The workers
+pick up a change within half a minute, without a restart. <a href="/connectors/{{ connector.id }}">Edit the connector</a>.</p>
+{% if error %}<p class="error" role="alert">Could not list its tables: {{ error }}</p>{% endif %}
+{% if gone %}<p class="warning" role="status">Picked but not readable now: {% for s, t in gone %}<code>{{ s }}.{{ t }}</code>{{ ', ' if not loop.last }}{% endfor %}.
+They stay picked, and are mounted again if they come back.</p>{% endif %}
+{% if more %}<p class="warning" role="status">The login can read more than {{ tables|length }} tables: only the first are listed. Mount them all, or give the
+connector a schema.</p>{% endif %}
+{% if not error %}
+<form method="post">
+  <fieldset>
+    <legend>Mount</legend>
+    <label><input type="radio" name="mode" value="all"{% if all %} checked{% endif %}> every table the login can read, including ones added later</label>
+    <label><input type="radio" name="mode" value="picked"{% if not all %} checked{% endif %}> only the tables ticked below</label>
+  </fieldset>
+  <table data-table>
+    <thead><tr><th data-orderable="false"><input type="checkbox" id="every" aria-label="Tick every table shown"></th>
+      <th data-dh-filter>Schema</th><th>Name</th><th data-dh-filter>Kind</th><th>Estimated rows</th><th>Columns</th></tr></thead>
+    <tbody>
+    {% for t in tables %}
+    <tr><td><input type="checkbox" name="table" value="{{ t.key }}"{% if t.picked %} checked{% endif %} aria-label="Mount {{ t.schema }}.{{ t.name }}"></td>
+        <td>{{ t.schema }}</td><td>{{ t.name }}</td><td>{{ t.kind }}</td>
+        <td class="num">{{ '{:,}'.format(t.rows) if t.rows is not none else '' }}</td>
+        <td class="muted">{{ t.columns|default('', true)|truncate(120) }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if not tables %}<p class="muted">The login can't read any table{% if connector.options.schema %} in that schema{% endif %}.</p>{% endif %}
+  <button>Save</button> <a href="/connectors">Back to connectors</a>
+</form>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+  // Ticking a table means mounting only the ticked ones.
+  const picked = () => { document.querySelector('input[name=mode][value=picked]').checked = true; };
+  document.querySelectorAll('input[name=table]').forEach(b => b.addEventListener('change', picked));
+  document.getElementById('every')?.addEventListener('change', e => {
+    document.querySelectorAll('input[name=table]').forEach(b => { b.checked = e.target.checked; });
+    picked();
+  });
+</script>
+{% include "tables.html" %}
+{% endblock %}

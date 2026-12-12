@@ -1,0 +1,68 @@
+# A small run of the Quack benchmark suite (bench/README.md): TPC-H and the dashboard mix on one Quack server, nightly
+# and on demand. Too slow and too noisy on shared runners to gate pull requests: compare its JSON between runs instead.
+name: Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      sf:
+        description: TPC-H scale factor
+        default: "0.1"
+      runs:
+        description: Timed runs per TPC-H query
+        default: "20"
+      levels:
+        description: Dashboard session counts
+        default: "1,8"
+      metadata_caches:
+        description: S3 metadata and Parquet footer caches (on by default)
+        type: boolean
+        default: true
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash # with pipefail, so a failed run isn't hidden by tee
+    env:
+      COMPOSE_PROJECT_NAME: limnos-bench
+      QUACK_CPUS: "2"
+      QUACK_MEMORY_LIMIT: 1GB
+      QUACK_MEM_CAP: 1536m
+      SF: ${{ inputs.sf || '0.1' }}
+      RUNS: ${{ inputs.runs || '20' }}
+      LEVELS: ${{ inputs.levels || '1,8' }}
+      QUACK_METADATA_CACHES: ${{ github.event_name == 'workflow_dispatch' && !inputs.metadata_caches && 'false' || 'true' }} # nightly: on
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: python3 bench/bench.py up --replicas 1
+      - run: python3 bench/bench.py tpch-load --sf "$SF"
+      - run: python3 bench/bench.py tpch --runs "$RUNS" --out bench/results/tpch.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: python3 bench/bench.py dashboard --levels "$LEVELS" --duration 20 --out bench/results/dashboard.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.sha }}
+          path: bench/results/*.json
+
+      - name: Stack logs
+        if: failure()
+        run: docker compose -p limnos-bench --project-directory deploy/compose -f deploy/compose/docker-compose.yml -f bench/compose.bench.yml logs --no-color quack
+
+      - name: Stop the stack
+        if: always()
+        run: python3 bench/bench.py down

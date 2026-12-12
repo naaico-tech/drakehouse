@@ -25,16 +25,19 @@
   {{ brand() }}
   <nav aria-label="Main">
     {% for group, links in [
-         ('Data', [('/', 'Overview', true), ('/workers', 'Workers', true), ('/projects', 'Projects', true), ('/runs', 'Runs', true), ('/lake', 'Lake', true),
-                   ('/queries', 'Queries', 'sql.run' in me.perms)]),
-         ('Access', [('/connect', 'Connect', 'sql.run' in me.perms), ('/tokens', 'SQL tokens', 'sql.run' in me.perms or 'users.manage' in me.perms),
-                     ('/users', 'Users', 'users.manage' in me.perms), ('/roles', 'Roles', 'users.manage' in me.perms)]),
-         ('Admin', [('/connectors', 'Connectors', 'connectors.manage' in me.perms),
+         ('', [('/', 'Home', true)]),
+         ('SQL', [('/queries', 'Queries', 'sql.run' in me.perms), ('/connect', 'Connect a client', 'sql.run' in me.perms)]),
+         ('Data', [('/data', 'Explorer', true)]),
+         ('Pipelines', [('/projects', 'dbt projects', true), ('/runs', 'Runs', true)]),
+         ('Compute', [('/workers', 'Workers', true)]),
+         ('Admin', [('/users', 'Users', 'users.manage' in me.perms), ('/roles', 'Roles', 'users.manage' in me.perms),
+                    ('/tokens', 'Tokens', 'sql.run' in me.perms or 'users.manage' in me.perms),
+                    ('/connectors', 'Connectors', 'connectors.manage' in me.perms),
                     ('/audit', 'Audit log', 'audit.view' in me.perms),
                     ('/settings', 'Settings', 'projects.manage' in me.perms or 'users.manage' in me.perms)])] %}
     {% set shown = links | selectattr(2) | list %}
     {% if shown %}
-    <div class="nav-group"><span>{{ group }}</span>
+    <div class="nav-group">{% if group %}<span>{{ group }}</span>{% endif %}
       {% for href, text, _ in shown %}
       <a href="{{ href }}"{% if here == href or (href != '/' and here.startswith(href + '/')) %} aria-current="page"{% endif %}>{{ text }}</a>
       {% endfor %}
@@ -47,9 +50,21 @@
 <div>
 <header class="topbar">
   <button type="button" class="palette-open" aria-keyshortcuts="Meta+K Control+K">Go to… <kbd>⌘K</kbd></button>
-  <form method="post" action="/logout">
-    <select class="theme" aria-label="Colour theme"><option value="">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select>
-    <span class="muted">{{ me.username }}</span> <a href="/password">Password</a> <button>Sign out</button></form>
+  {% set new = [('/queries', 'Query', 'sql.run' in me.perms), ('/projects/new', 'dbt project', 'projects.manage' in me.perms),
+                ('/schedules/new', 'Schedule', 'projects.manage' in me.perms), ('/connectors/new', 'Connector', 'connectors.manage' in me.perms),
+                ('/tokens/new', 'Token', 'sql.run' in me.perms), ('/users/new', 'User', 'users.manage' in me.perms),
+                ('/roles/new', 'Role', 'users.manage' in me.perms)] | selectattr(2) | list %}
+  <div class="topbar-end">
+  {% if new %}<details class="menu"><summary class="button primary">+ New</summary>
+    <ul>{% for href, text, _ in new %}<li><a href="{{ href }}">{{ text }}</a></li>{% endfor %}</ul></details>{% endif %}
+  <details class="menu account"><summary class="button" aria-label="Account: {{ me.username }}"><span class="avatar" aria-hidden="true">{{ me.username[:2] | upper }}</span> {{ me.username }}</summary>
+    <ul>
+      <li><label>Theme <select class="theme"><option value="">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select></label></li>
+      <li><a href="/password">Change password</a></li>
+      {% if 'sql.run' in me.perms %}<li><a href="/tokens">Your tokens</a></li>{% endif %}
+      <li><form method="post" action="/logout"><button>Sign out</button></form></li>
+    </ul></details>
+  </div>
 </header>
 {% endif %}
 <main id="main">
@@ -63,6 +78,12 @@
   <ul id="palette-list" role="listbox" aria-label="Results"></ul>
 </dialog>
 {% endif %}
+<dialog id="confirm" aria-labelledby="confirm-text">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <div class="actions"><button value="cancel" autofocus>Cancel</button><button value="ok" class="danger"></button></div>
+  </form>
+</dialog>
 <script>
   // On a phone the nav is one scrolling row: bring the current page into view.
   document.querySelector('nav [aria-current]')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
@@ -75,18 +96,40 @@
     splash.addEventListener('click', end);
     splash.addEventListener('animationend', e => { if (e.target === splash) end(); });
   }
-  document.addEventListener('submit', e => { const m = e.submitter && e.submitter.dataset.confirm; if (m && !confirm(m)) e.preventDefault(); });
+  // A top-bar menu closes on a click outside it or on Escape.
+  document.addEventListener('click', e => { for (const d of document.querySelectorAll('details.menu[open]')) if (!d.contains(e.target)) d.open = false; });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelectorAll('details.menu[open]').forEach(d => d.open = false); });
+  // It asks in the page, naming the object and what happens; the dialog's own button says the action again.
+  document.addEventListener('submit', e => {
+    const b = e.submitter, m = b && b.dataset.confirm, d = document.getElementById('confirm');
+    if (!m || b.dataset.confirmed || !d.showModal) { if (m && !d.showModal && !confirm(m)) e.preventDefault(); return; }
+    e.preventDefault();
+    d.querySelector('p').textContent = m;
+    d.querySelector('[value=ok]').textContent = b.textContent.trim();
+    d.returnValue = '';
+    d.onclose = () => {
+      if (d.returnValue !== 'ok') return b.focus();
+      b.dataset.confirmed = '1'; b.form.requestSubmit(b); delete b.dataset.confirmed;
+    };
+    d.showModal();
+  });
 </script>
 {% if me %}<script>
-  // Go to (⌘K or Ctrl+K): jump to a page from the sidebar, a lake table, or a run by its number.
+  // Go to (⌘K or Ctrl+K): jump to a page from the sidebar, a table or column in the Data explorer, or a run by its number.
   (() => {
     const dlg = document.getElementById('palette'), input = dlg.querySelector('input'), list = dlg.querySelector('ul');
     const items = [...document.querySelectorAll('.sidebar nav a')].map(a => ({label: a.textContent.trim(), hint: 'Page', href: a.getAttribute('href')}));
     let tables, shown = [], at = 0;
-    const loadTables = () => tables ??= fetch('/lake', {headers: {Accept: 'application/json'}})
-      .then(r => r.ok ? r.json() : {tables: []}).catch(() => ({tables: []}))
-      .then(d => (d.tables || []).filter(t => t.kind === 'table').map(t => ({label: `${t.schema_name}.${t.table_name}`, hint: 'Table',
-        href: `/lake/${encodeURIComponent(t.schema_name)}/${encodeURIComponent(t.table_name)}`})))
+    const at3 = (c, s, t) => `/data/${[c, s, t].map(encodeURIComponent).join('/')}`;
+    const loadTables = () => tables ??= fetch('/data', {headers: {Accept: 'application/json'}})
+      .then(r => r.ok ? r.json() : {}).catch(() => ({}))
+      .then(d => [].concat(
+        (d.tables || []).map(t => ({label: `${t.schema_name}.${t.table_name}`, hint: t.kind === 'view' ? 'View' : 'Table',
+          href: at3('lake', t.schema_name, t.table_name)})),
+        (d.sources || []).flatMap(s => (s.tables || []).map(t => ({label: `${s.name}.${t.schema}.${t.name}`, hint: 'Source table',
+          href: at3(s.name, t.schema, t.name)}))),
+        (d.columns || []).map(c => ({label: `${c.column} in ${c.catalog === 'lake' ? '' : c.catalog + '.'}${c.schema}.${c.table}`,
+          hint: 'Column', href: at3(c.catalog, c.schema, c.table) + '?tab=columns'}))))
       .then(t => (tables = t, render(), t));
     function render() {
       const q = input.value.trim().toLowerCase(), run = q.match(/^#?(\d+)$/);

@@ -31,6 +31,7 @@ func openDuckDB(t *testing.T) *sql.DB {
 		t.Fatal(err)
 	}
 	db.SetMaxOpenConns(1) // one connection, so session settings stick
+	clear(checks.m)       // each test's lake starts at snapshot 1, with its own tables
 	t.Cleanup(func() { db.Close() })
 	return db
 }

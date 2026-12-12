@@ -27,7 +27,9 @@ metadata:
     {{- include "limnos.labels" (list . "quack") | nindent 4 }}
 spec:
   serviceName: {{ $name }}
+  {{- if not .Values.quack.autoscaling.enabled }}
   replicas: {{ $pool.replicas }}
+  {{- end }}
   podManagementPolicy: Parallel
   selector:
     matchLabels:
@@ -42,6 +44,8 @@ spec:
       securityContext:
         {{- include "limnos.podSecurityContext" . | nindent 8 }}
         fsGroup: 10001 # lets the server read its key from the 0440 Secret volume
+      # On SIGTERM a server finishes its running statements, up to 5 s before this ends (see server.py).
+      terminationGracePeriodSeconds: {{ .Values.quack.terminationGracePeriodSeconds }}
       # server.py exits if the catalog is unreachable.
       initContainers:
         {{- include "limnos.waitForPostgresql" . | nindent 8 }}
@@ -55,8 +59,49 @@ spec:
             {{- include "limnos.lakeEnv" . | nindent 12 }}
             - name: QUACK_TOKEN
               {{- include "limnos.secretEnv" (list . "quack-token") | nindent 14 }}
+            - name: QUACK_DRAIN_SECONDS
+              value: {{ max 1 (sub (int .Values.quack.terminationGracePeriodSeconds) 5) | quote }}
+            - name: CONNECTOR_KEY
+              {{- include "limnos.secretEnv" (list . "connector-key") | nindent 14 }}
+            {{- /* Each setting: the pool's own, else from the pool's resources, else the global one, else from the
+                 global resources. Without a limit, MEMORY_LIMIT and THREADS are left to server.py and DuckDB. */}}
+            {{- $own := $pool.resources }}
+            {{- $res := $own | default .Values.quack.resources | default dict }}
+            {{- $memCap := dig "limits" "memory" "" $res }}
+            {{- $cpuCap := dig "limits" "cpu" "" $res }}
+            {{- $mem := $pool.memoryLimit }}
+            {{- if and (not $mem) $own $memCap }}{{ $mem = include "limnos.memoryLimit" $memCap }}{{ end }}
+            {{- if not $mem }}{{ $mem = .Values.quack.memoryLimit }}{{ end }}
+            {{- if and (not $mem) $memCap }}{{ $mem = include "limnos.memoryLimit" $memCap }}{{ end }}
+            {{- $threads := $pool.threads }}
+            {{- if and (not $threads) $own $cpuCap }}{{ $threads = include "limnos.cpuThreads" $cpuCap }}{{ end }}
+            {{- if not $threads }}{{ $threads = .Values.quack.threads }}{{ end }}
+            {{- if and (not $threads) $cpuCap }}{{ $threads = include "limnos.cpuThreads" $cpuCap }}{{ end }}
+            {{- if eq (toString .Values.quack.spill.medium) "Memory" }}
+            {{- /* A spill in memory counts against the container's limit, next to DuckDB's own memory. */}}
+            {{- if not (and $mem $memCap) }}
+            {{- fail (printf "quack.spill.medium Memory needs resources.limits.memory in pool %s" $pool.name) }}
+            {{- end }}
+            {{- if gt (add (include "limnos.bytes" .Values.quack.spill.sizeLimit | int64) (include "limnos.bytes" $mem | int64)) (include "limnos.bytes" $memCap | int64) }}
+            {{- fail (printf "pool %s: quack.spill.sizeLimit %v plus memory limit %v is more than resources.limits.memory %v, so spilling to memory could get the pod OOM-killed: lower memoryLimit or spill.sizeLimit" $pool.name .Values.quack.spill.sizeLimit $mem $memCap) }}
+            {{- end }}
+            {{- end }}
+            {{- with $mem }}
             - name: MEMORY_LIMIT
-              value: {{ $pool.memoryLimit | default .Values.quack.memoryLimit | quote }}
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $threads }}
+            - name: THREADS
+              value: {{ . | quote }}
+            {{- end }}
+            - name: MAX_TEMP_DIRECTORY_SIZE
+              value: {{ printf "%dMiB" (div (mul (include "limnos.bytes" .Values.quack.spill.sizeLimit | int64) 9) 10485760) | quote }}
+            - name: HTTP_METADATA_CACHE
+              value: {{ .Values.quack.caches.httpMetadata | quote }}
+            - name: PARQUET_METADATA_CACHE
+              value: {{ .Values.quack.caches.parquetMetadata | quote }}
+            - name: EXTERNAL_FILE_CACHE
+              value: {{ .Values.quack.caches.externalFile | quote }}
             - name: QUACK_LISTEN
               value: quack:0.0.0.0:9494
             - name: QUACK_TLS_CERT
@@ -87,7 +132,15 @@ spec:
             - name: tls
               mountPath: /tls
               readOnly: true
+            - name: spill
+              mountPath: /tmp/spill
       volumes:
+        - name: spill
+          emptyDir:
+            sizeLimit: {{ .Values.quack.spill.sizeLimit }}
+            {{- with .Values.quack.spill.medium }}
+            medium: {{ . }}
+            {{- end }}
         - name: tls
           secret:
             secretName: {{ include "limnos.quackTlsSecret" . }}

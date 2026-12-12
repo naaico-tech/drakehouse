@@ -1,0 +1,61 @@
+{#- Shared page parts. A page imports them with {% import "macros.html" as ui %}. -#}
+
+{#- The page title, with the page's main action at the top right when there is one: a link styled as the primary button. -#}
+{% macro head(title, href=None, label=None) -%}
+<div class="page-head"><h1>{{ title }}</h1>{% if href %}<a class="button primary" href="{{ href }}">{{ label }}</a>{% endif %}</div>
+{%- endmacro %}
+
+{#- Tabs inside a page, as links, so each tab has its own URL and works without JavaScript.
+    items: (key, href, label) triples; current: the key of the tab shown. -#}
+{% macro tabs(items, current) -%}
+<nav class="tabs" aria-label="Sections of this page">
+  {%- for key, href, label in items %}<a href="{{ href }}"{% if key == current %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor -%}
+</nav>
+{%- endmacro %}
+
+{#- The Data explorer's tree: the lake's schemas and tables, then each source's. Plain links in <details>, so it works
+    without JavaScript; the branch holding the page shown is open. at: (catalog, schema, table), any part None. -#}
+{% macro tree(schemas, sources, manage, at=(None, None, None)) -%}
+<nav class="tree" aria-label="Catalogs">
+  <details{% if at[0] in (None, 'lake') %} open{% endif %}><summary><a href="/data/lake"{% if at[0] == 'lake' and not at[1] %} aria-current="page"{% endif %}>lake</a></summary>
+    {% for schema, tables in schemas | dictsort %}
+    <details{% if at[0] == 'lake' and at[1] == schema %} open{% endif %}><summary>{{ schema }}</summary><ul>
+      {% for t in tables %}<li><a href="/data/lake/{{ schema | urlencode }}/{{ t.table_name | urlencode }}"
+        {%- if at == ('lake', schema, t.table_name) %} aria-current="page"{% endif %}>{{ t.table_name }}</a>{% if t.kind == 'view' %} <small>view</small>{% endif %}</li>{% endfor %}
+    </ul></details>
+    {% else %}<p class="muted">No tables yet.</p>{% endfor %}
+  </details>
+  <p class="tree-group">Sources</p>
+  {% for s in sources %}
+  <details{% if at[0] == s.name %} open{% endif %}><summary><a href="/data/{{ s.name | urlencode }}"{% if at[0] == s.name and not at[1] %} aria-current="page"{% endif %}>{{ s.name }}</a></summary>
+    {% for schema, tables in s.tables | groupby('schema') %}
+    <details{% if at[0] == s.name and at[1] == schema %} open{% endif %}><summary>{{ schema }}</summary><ul>
+      {% for t in tables %}<li><a href="/data/{{ s.name | urlencode }}/{{ schema | urlencode }}/{{ t.name | urlencode }}"
+        {%- if at == (s.name, schema, t.name) %} aria-current="page"{% endif %}>{{ t.name }}</a></li>{% endfor %}
+    </ul></details>
+    {% else %}<p class="muted">{{ 'No tables mounted.' if s.readable else 'You can’t read this source.' }}</p>{% endfor %}
+  </details>
+  {% else %}<p class="muted">No sources yet.</p>{% endfor %}
+  {% if manage %}<a class="tree-add" href="/connectors/new">+ Add source</a>{% endif %}
+</nav>
+{%- endmacro %}
+
+{#- A dbt project's lineage from manifest_graph(), boxes coloured by one run's results (lineage()). -#}
+{% macro lineage(lineage) -%}
+<div class="lineage">
+<svg width="{{ lineage.width + 2 }}" height="{{ lineage.height + 2 }}" viewBox="-1 -1 {{ lineage.width + 2 }} {{ lineage.height + 2 }}"
+     role="img" aria-label="Lineage of {{ lineage.boxes | length }} models, seeds, snapshots and sources">
+  {% for d in lineage.edges %}<path class="ln-edge" d="{{ d }}"/>{% endfor %}
+  {% for b in lineage.boxes %}
+  {% if b.href %}<a href="{{ b.href }}">{% endif %}
+  <g class="ln-node" data-status="{{ b.status }}" data-kind="{{ b.kind }}"{% if b.failed_tests %} data-tests="failed"{% endif %}
+     transform="translate({{ b.x }} {{ b.y }})">
+    <title>{{ b.uid }}: {{ b.status }}{% if b.failed_tests %}; failed: {{ b.failed_tests | join(', ') }}{% endif %}</title>
+    <rect width="190" height="30" rx="6"/><circle cx="14" cy="15" r="4"/>
+    <text x="26" y="19.5">{{ b.label }}</text>
+  </g>
+  {% if b.href %}</a>{% endif %}
+  {% endfor %}
+</svg>
+</div>
+{%- endmacro %}

@@ -24,25 +24,59 @@ quack:
   # Extra named pools, each with its own servers and gateways, so one kind of work (dashboards,
   # say) doesn't queue behind another. Clients pick a pool with the header x-limnos-pool: <name>
   # (ADBC: adbc.flight.sql.rpc.call_header.x-limnos-pool); without it they use the default
-  # pool. memoryLimit and resources default to the ones below.
+  # pool. memoryLimit, threads and resources default to the ones below.
   pools: []
   #  - name: bi
   #    replicas: 2
   #    gatewayReplicas: 2
-  #    memoryLimit: 2GB
-  #    resources: {requests: {cpu: "1", memory: 3Gi}, limits: {memory: 4Gi}}
+  #    resources: {requests: {cpu: "1", memory: 3Gi}, limits: {cpu: "2", memory: 4Gi}}
   image:
     repository: ghcr.io/naaico-tech/limnos-quack
     tag: "0.1.0"
     pullPolicy: IfNotPresent
-  # DuckDB memory_limit. Keep it well under the container memory limit.
-  memoryLimit: 256MB
+  # Add Quack servers to a pool while its statements queue, and remove them once idle (each pool runs
+  # between its replicas and maxReplicas; a pool can set its own maxReplicas). Needs KEDA and a
+  # Prometheus that scrapes the gateways' /metrics (port 9090) with namespace and pod labels, as the
+  # Prometheus Operator and the usual kubernetes-pods scrape config give them. Each pool scales to
+  # ceil(statements running and waiting on its gateways / slots a server gives them), where a server
+  # gives each gateway gateway.maxConcurrentQueries slots.
+  # Every gateway attaches maxReplicas servers; those not running are out of rotation until they are.
+  autoscaling:
+    enabled: false
+    maxReplicas: 4
+    prometheusAddress: "" # e.g. http://prometheus-operated.monitoring.svc:9090
+    # How long a pool stays idle (nothing running or waiting) before it shrinks back to its replicas.
+    cooldownSeconds: 300
+  # How long a stopping server (a rolling restart, a scale-down) may take to finish the statements
+  # it runs; the gateways send new ones to the other servers meanwhile. Set it above your longest
+  # statements: one still running 5 seconds before this ends fails.
+  terminationGracePeriodSeconds: 60
+  # DuckDB memory_limit. Empty: 75% of resources.limits.memory. Set it to override; keep it well
+  # under the container memory limit. A pool's own memoryLimit, then its own resources, win over this.
+  memoryLimit: ""
+  # DuckDB threads. Empty: resources.limits.cpu rounded down, at least 1. Without a CPU limit (as
+  # below) it is left to DuckDB, which runs a thread per node core, so a pod can use idle cores. A
+  # pool's own threads, then its own resources, win over this.
+  threads: ""
   resources:
     requests:
       cpu: 250m
       memory: 512Mi
     limits:
       memory: 1Gi
+  # In-memory caches: data of the files read (within memoryLimit), S3 object metadata and Parquet
+  # footers. Lake files are never rewritten in place, so nothing cached goes stale.
+  caches:
+    httpMetadata: true
+    parquetMetadata: true
+    externalFile: true
+  # Statements bigger than memoryLimit spill to an emptyDir of at most this size (node disk, or
+  # memory with medium: Memory, where it counts against the memory limit: the chart then refuses a
+  # sizeLimit that, with memoryLimit, exceeds resources.limits.memory). DuckDB stops spilling
+  # at 90% of it, so a statement fails before the pod would be evicted.
+  spill:
+    sizeLimit: 10Gi
+    medium: ""
   tls:
     # The Quack servers serve TLS; the gateway trusts their CA. Leave empty to generate a private
     # CA and certificate on first install (kept on upgrade). Or name a Secret holding ca.crt,
@@ -60,6 +94,12 @@ gateway:
   # Queries one gateway runs at once on each Quack server; more wait in line (up to 30s, then
   # "gateway busy"). A server can so run up to this many times the pool's gateways at once.
   maxConcurrentQueries: 4
+  # Results of statements sent with an x-limnos-cache header (see docs/gateway.md), kept in each
+  # gateway's memory up to this many MiB; 0 turns the result cache off.
+  resultCacheMB: 64
+  # Keep cached results in Redis instead, shared by every gateway: the name of a Secret whose
+  # "url" key holds a redis:// or rediss:// URL. resultCacheMB / 64 still caps one result.
+  redisSecret: ""
   # The gateway's own PostgreSQL login. The control plane creates it (or, if postgresql.user can't
   # create roles, finds it already made) and grants it only what the gateway needs: reading tokens,
   # users, roles and grants, and writing the statement log. The password is generated on install
@@ -121,6 +161,11 @@ control:
   adminUser: admin
   # Days the gateways' statement log is kept (the Queries page's history).
   statementLogDays: 30
+  # DuckLake maintenance: after a dbt run, once none is running and at most this often, the control plane
+  # merges small files, expires snapshots older than snapshotDays (time travel goes back that far) and deletes
+  # files nothing references. 0 turns it off; always 0 in a shadow install (see docs/upgrade.md).
+  lakeMaintenanceHours: 24
+  snapshotDays: 7
   # Single sign-on through an OpenID Connect provider, beside local sign-in; off while issuer is empty.
   # Register https://<edge host>/login/sso/callback with the provider, and put the client secret in a
   # Secret you create, under the key client-secret, named by existingSecret.
@@ -197,6 +242,11 @@ networkPolicy:
     # - ipBlock: {cidr: 10.0.12.0/24}
   s3:
     to: []
+  # Extra egress rules for the Quack servers and the control plane: the databases of the PostgreSQL
+  # source connectors they mount and browse. Empty: connectors can't be reached while network policies are on.
+  connectorEgress: []
+    # - to: [{ipBlock: {cidr: 10.0.20.0/24}}]
+    #   ports: [{port: 5432}]
   # Extra egress rules for dbt workers: the Git servers they fetch projects from.
   workerEgress:
     - ports: [{port: 443}, {port: 22}, {port: 80}, {port: 9418}]
@@ -209,7 +259,7 @@ networkPolicy:
 
 # PgBouncer in front of PostgreSQL, for when many workers and gateways would open too many
 # connections. Off by default. Transaction pooling works with every component, Quack's DuckLake
-# catalog included (see the README).
+# catalog included (see docs/kubernetes.md).
 pgbouncer:
   enabled: false
   image: ghcr.io/cloudnative-pg/pgbouncer:1.26.1-trixie

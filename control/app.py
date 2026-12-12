@@ -35,7 +35,7 @@ from authlib.integrations.starlette_client import OAuth
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from psycopg import sql as pgsql
 from psycopg.rows import dict_row
@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS control.statement_log (
 );
 CREATE INDEX IF NOT EXISTS statement_log_at ON control.statement_log (at);
 CREATE INDEX IF NOT EXISTS statement_log_user_at ON control.statement_log (user_id, at);
+ALTER TABLE control.statement_log ADD COLUMN IF NOT EXISTS quack text;  -- the worker it ran on; NULL if none
 -- Each gateway rewrites its own row every two seconds. stats has finished and failed (statements since it
 -- started) and servers: each Quack server it attaches, with uri, up (in rotation), slots, running and figures.
 -- queries has the statements it runs now, each with id, user_id (0: the break-glass token), username, sql,
@@ -246,7 +247,7 @@ CREATE TABLE IF NOT EXISTS control.schedules (
     created_at  timestamptz NOT NULL DEFAULT now()
 );
 -- External systems mounted as DuckDB catalogs named after them. The secret is a Fernet token (CONNECTOR_KEY)
--- of a JSON object; only the control plane reads it, never the gateway.
+-- of a JSON object; the control plane and the Quack servers (which mount them) read it, never the gateway.
 CREATE TABLE IF NOT EXISTS control.connectors (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name       text NOT NULL UNIQUE CHECK (name ~ '^[a-z_][a-z0-9_]{0,62}$'
@@ -258,6 +259,17 @@ CREATE TABLE IF NOT EXISTS control.connectors (
     enabled    boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
+);
+-- The tables picked to mount, as [[schema, table], ...]; NULL mounts every table its login can read. The gateway
+-- allows reads of only these. checked_at and check_error: when the panel last browsed it, and what went wrong.
+ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS tables jsonb;
+ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS checked_at timestamptz;
+ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS check_error text;
+-- Lets a role's users read a source connector's catalog (its picked tables) through the gateway.
+CREATE TABLE IF NOT EXISTS control.connector_grants (
+    role      text NOT NULL REFERENCES control.roles (name) ON DELETE CASCADE,
+    connector text NOT NULL REFERENCES control.connectors (name) ON DELETE CASCADE,
+    PRIMARY KEY (role, connector)
 );
 CREATE TABLE IF NOT EXISTS control.saved_queries (  -- the Queries page's saved statements, each user's own
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -292,6 +304,8 @@ GRANT SELECT (id, username, disabled, kind) ON control.users TO {role};  -- not 
 GRANT SELECT (user_id, role) ON control.user_roles TO {role};
 GRANT SELECT (name, permissions) ON control.roles TO {role};
 GRANT SELECT (role, schema_name, table_name, privilege) ON control.data_grants TO {role};
+GRANT SELECT (role, connector) ON control.connector_grants TO {role};
+GRANT SELECT (name, role, enabled, tables) ON control.connectors TO {role};  -- not their options or secrets
 GRANT UPDATE (last_used_at) ON control.api_tokens TO {role};
 GRANT INSERT ON control.statement_log TO {role};
 GRANT INSERT, UPDATE ON control.gateways TO {role};
@@ -404,10 +418,54 @@ def scheduler():
             time.sleep(10)
 
 
+MAINTENANCE_HOURS = float(env.get("LAKE_MAINTENANCE_HOURS") or 24)  # 0: never
+SNAPSHOT_DAYS = int(env.get("LAKE_SNAPSHOT_DAYS") or 7)
+# DuckLake maintenance, in order. Files expired snapshots or merges leave go only once a day old, so a reader
+# still on an older snapshot, or a write still adding files, keeps them.
+MAINTENANCE = [
+    ("merge_adjacent_files", "CALL ducklake_merge_adjacent_files('lake')"),
+    ("expire_snapshots", "CALL ducklake_expire_snapshots('lake', older_than => now() - INTERVAL '{days} days')"),
+    ("cleanup_old_files", "CALL ducklake_cleanup_old_files('lake', older_than => now() - INTERVAL '1 day')"),
+    ("delete_orphaned_files", "CALL ducklake_delete_orphaned_files('lake', older_than => now() - INTERVAL '1 day')"),
+]
+MAINTENANCE_DUE = """
+SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM control.runs WHERE status = 'running')
+  AND EXISTS (SELECT 1 FROM control.runs WHERE status = 'success' AND finished_at > coalesce(
+      (SELECT max(at) FROM control.audit_log WHERE action = 'lake.maintenance'), '-infinity'))
+  AND coalesce((SELECT max(at) FROM control.audit_log WHERE action = 'lake.maintenance'), '-infinity')
+      < now() - make_interval(secs => %s)
+"""
+
+
+def maintain():
+    """Compact the lake and drop what old snapshots hold, once a dbt run has written since the last time and none
+    is running, at most every MAINTENANCE_HOURS. One control plane at a time; the audit log records each pass."""
+    while True:
+        time.sleep(60)
+        try:
+            with connect() as conn, conn.transaction():
+                if not conn.execute("SELECT pg_try_advisory_xact_lock(hashtext('limnos.maintenance')) AS ok").fetchone()["ok"]:
+                    continue
+                if not conn.execute(MAINTENANCE_DUE, [MAINTENANCE_HOURS * 3600]).fetchone():
+                    continue
+                started, failed = time.monotonic(), {}
+                for step, sql in MAINTENANCE:
+                    try:
+                        lake_query(sql.format(days=SNAPSHOT_DAYS))
+                    except Exception as e:  # a write that raced a merge fails it; the next pass tries again
+                        failed[step] = str(e)[:500]
+                audit(conn, "system", "lake.maintenance", "lake",
+                      seconds=round(time.monotonic() - started, 1), **({"failed": failed} if failed else {}))
+        except Exception:
+            traceback.print_exc()
+
+
 @asynccontextmanager
 async def lifespan(_):
     setup()
     threading.Thread(target=scheduler, daemon=True).start()
+    if MAINTENANCE_HOURS > 0:
+        threading.Thread(target=maintain, daemon=True).start()
     yield
 
 
@@ -754,7 +812,25 @@ def overview(request: Request, conn: DB, user=need("view")):
         "ORDER BY status <> 'failed', project").fetchall()
     failed = conn.execute("SELECT count(*) AS n FROM control.runs WHERE status = 'failed' "
                           "AND finished_at > now() - interval '1 day'").fetchone()["n"]
-    return page(request, "overview.html", user, quack=quack, latest=latest, failed_day=failed, **fleet(conn, user))
+    # Queries in each of the last 24 hours, this one included, oldest first: the user's own, or with platform.admin
+    # everyone's, as in history().
+    ago = {r["h"]: r["n"] for r in conn.execute(
+        "SELECT extract(epoch FROM date_trunc('hour', now()) - date_trunc('hour', at))::int / 3600 AS h, count(*) AS n "
+        "FROM control.statement_log WHERE at >= date_trunc('hour', now()) - interval '23 hours' AND (user_id = %s OR %s) "
+        "GROUP BY 1", [user["id"], "platform.admin" in user["perms"]]).fetchall()}
+    attention = {
+        "sources": conn.execute("SELECT id, name, check_error FROM control.connectors WHERE check_error IS NOT NULL "
+                                "ORDER BY name").fetchall() if "connectors.manage" in user["perms"] else [],
+        "tokens": conn.execute("SELECT name, expires_at FROM control.api_tokens WHERE user_id = %s AND session_hash IS NULL "
+                               "AND expires_at > now() AND expires_at < now() + interval '7 days' ORDER BY expires_at",
+                               [user["id"]]).fetchall()}
+    recent = {
+        "saved": conn.execute("SELECT id, name, saved_at FROM control.saved_queries WHERE user_id = %s "
+                              "ORDER BY saved_at DESC LIMIT 5", [user["id"]]).fetchall(),
+        "runs": conn.execute(RUNS + "WHERE r.requested_by = %s ORDER BY r.id DESC LIMIT 5", [user["username"]]).fetchall()}
+    return page(request, "overview.html", user, quack=quack, latest=latest, failed_day=failed,
+                queries_by_hour=[ago.get(h, 0) for h in range(23, -1, -1)], attention=attention, recent=recent,
+                **fleet(conn, user))
 
 
 # ---------- users, roles and the audit log ----------
@@ -799,6 +875,19 @@ def users(request: Request, conn: DB, user=need("users.manage")):
     return users_page(request, conn, user)
 
 
+@app.get("/users/{uid:int}")
+def user_detail(request: Request, conn: DB, uid: int, user=need("users.manage")):
+    u = conn.execute(USERS + "WHERE u.id = %s GROUP BY u.id", [uid]).fetchone()
+    if not u:
+        raise HTTPException(404, "No such user")
+    tokens = conn.execute("SELECT id, name, hint, created_at, expires_at, expires_at <= now() AS expired, last_used_at, "
+                          "session_hash IS NOT NULL AS session FROM control.api_tokens WHERE user_id = %s "
+                          "ORDER BY id DESC", [uid]).fetchall()
+    events = conn.execute("SELECT at, actor, action, target, detail FROM control.audit_log "
+                          "WHERE actor = %s OR target = %s ORDER BY id DESC LIMIT 50", [u["username"]] * 2).fetchall()
+    return page(request, "user.html", user, person=u, roles=all_roles(conn), tokens=tokens, events=events)
+
+
 def users_page(request, conn, user, invite=None):
     rows = conn.execute(USERS + "GROUP BY u.id ORDER BY u.kind, u.username").fetchall()
     invites = conn.execute("SELECT id, username, roles, created_by, created_at, expires_at, used_at, revoked_at, "
@@ -821,7 +910,7 @@ def create_user(request: Request, conn: DB, username: Annotated[str, Form()], pa
         for r in roles:
             conn.execute("INSERT INTO control.user_roles VALUES (%s, %s)", [uid, r])
         audit(conn, user["username"], "user.create", username, roles=roles)
-    return done(request, "/users", id=uid)
+    return done(request, f"/users/{uid}", id=uid)
 
 
 @app.post("/users/{uid}/roles")
@@ -837,7 +926,7 @@ def set_roles(request: Request, conn: DB, uid: int, roles: Annotated[list[str], 
         for r in roles:
             conn.execute("INSERT INTO control.user_roles VALUES (%s, %s)", [uid, r])
         audit(conn, user["username"], "user.roles", target["username"], before=target["roles"], after=roles)
-    return done(request, "/users", ok=True)
+    return done(request, f"/users/{uid}", ok=True)
 
 
 @app.post("/users/{uid}/{action}")
@@ -858,7 +947,7 @@ def change_user(request: Request, conn: DB, uid: int, action: str, user=need("us
             if action == "disable":
                 conn.execute("DELETE FROM control.sessions WHERE user_id = %s", [uid])
         audit(conn, user["username"], f"user.{action}", target["username"])
-    return done(request, "/users", ok=True)
+    return done(request, "/users" if action == "delete" else f"/users/{uid}", ok=True)
 
 
 # ---------- invite links ----------
@@ -940,11 +1029,38 @@ def accept_invite(request: Request, conn: DB, token: str, password: Annotated[st
     return done(request, "/login", ok=True, username=inv["username"])
 
 
+AUDIT_FILTERS = ("actor", "action", "target")
+
+
 @app.get("/audit")
 def audit_log(request: Request, conn: DB, user=need("audit.view")):
+    """The latest 500 entries, filtered by who, what (an action or its kind, as "user") and target, each exactly."""
+    f = {k: request.query_params.get(k, "").strip() for k in AUDIT_FILTERS}
+    where = ["actor = %(actor)s"] * bool(f["actor"]) + ["target = %(target)s"] * bool(f["target"])
+    if f["action"]:
+        where.append("(action = %(action)s OR action LIKE %(kind)s)")
     rows = conn.execute("SELECT at, actor, action, target, detail FROM control.audit_log "
-                        "ORDER BY id DESC LIMIT 500").fetchall()
-    return page(request, "audit.html", user, entries=rows)
+                        f"{'WHERE ' + ' AND '.join(where) if where else ''} ORDER BY id DESC LIMIT 500",
+                        {**f, "kind": f["action"].replace("%", "").replace("_", r"\_") + ".%"}).fetchall()
+    links = audit_links(conn, user)
+    for r in rows:
+        r["href"] = links(r["action"], r["target"])
+    actions = [a["action"] for a in conn.execute("SELECT DISTINCT action FROM control.audit_log ORDER BY 1").fetchall()]
+    return page(request, "audit.html", user, entries=rows, filters=f, actions=actions,
+                kinds=sorted({a.split(".")[0] for a in actions}))
+
+
+def audit_links(conn, user):
+    """Where an entry's target has a page: users, roles and projects by name, for those who may open those pages."""
+    pages = {}
+    if "users.manage" in user["perms"]:
+        pages["user"] = {r["username"]: f"/users/{r['id']}" for r in conn.execute("SELECT id, username FROM control.users")}
+        pages["role"] = {r["name"]: f"/roles/{r['name']}" for r in conn.execute("SELECT name FROM control.roles")}
+    if "view" in user["perms"]:
+        pages["project"] = {r["name"]: f"/projects/{r['id']}" for r in conn.execute("SELECT id, name FROM control.projects")}
+    kinds = {"user": "user", "invite": "user", "token": "user", "service_account": "user",
+             "role": "role", "grant": "role", "project": "project", "run": "project", "schedule": "project"}
+    return lambda action, target: pages.get(kinds.get(action.split(".")[0]), {}).get(target)
 
 
 # ---------- projects, schedules and runs ----------
@@ -961,17 +1077,110 @@ def projects(request: Request, conn: DB, user=need("view")):
     return projects_page(request, conn, user)
 
 
-def projects_page(request, conn, user, webhook=None):
-    rows = conn.execute("SELECT p.id, p.name, p.kind, p.git_url, p.git_ref, p.target_schema, p.created_at, "
-                        "       u.username AS service_account, p.webhook_secret IS NOT NULL AS webhook "
-                        "FROM control.projects p LEFT JOIN control.users u ON u.id = p.service_user_id "
-                        "ORDER BY p.name").fetchall()
+# Each create form has its own page, opened from its list's main action or the top bar's New menu; it posts to the
+# same address as before, which answers as it always has.
+
+@app.get("/projects/new")
+def new_project(request: Request, user=need("projects.manage")):
+    return page(request, "project_new.html", user)
+
+
+@app.get("/schedules/new")
+def new_schedule(request: Request, conn: DB, user=need("projects.manage")):
+    return page(request, "schedule_new.html", user,
+                projects=conn.execute("SELECT id, name FROM control.projects ORDER BY name").fetchall())
+
+
+@app.get("/users/new")
+def new_user(request: Request, conn: DB, user=need("users.manage")):
+    return page(request, "user_new.html", user, roles=all_roles(conn))
+
+
+@app.get("/roles/new")
+def new_role(request: Request, user=need("users.manage")):
+    return page(request, "role_new.html", user)
+
+
+@app.get("/tokens/new")
+def new_token(request: Request, user=need("sql.run")):
+    return page(request, "token_new.html", user)
+
+
+PROJECTS = ("SELECT p.id, p.name, p.kind, p.git_url, p.git_ref, p.target_schema, p.created_at, p.service_user_id, "
+            "       u.username AS service_account, p.webhook_secret IS NOT NULL AS webhook, "
+            "       (SELECT row_to_json(r) FROM (SELECT id, status, queued_at FROM control.runs "
+            "        WHERE project_id = p.id ORDER BY id DESC LIMIT 1) r) AS last_run "
+            "FROM control.projects p LEFT JOIN control.users u ON u.id = p.service_user_id ")
+
+
+def projects_page(request, conn, user):
+    rows = conn.execute(PROJECTS + "ORDER BY p.name").fetchall()
     for r in rows:
         r["git_url"] = safe_url(r["git_url"])
     schedules = conn.execute("SELECT s.id, s.project_id, p.name AS project, s.cron, s.next_run_at "
                              "FROM control.schedules s JOIN control.projects p ON p.id = s.project_id "
                              "ORDER BY p.name, s.id").fetchall()
-    return page(request, "projects.html", user, projects=rows, schedules=schedules, webhook=webhook)
+    return page(request, "projects.html", user, projects=rows, schedules=schedules)
+
+
+MATRIX_RUNS = 12
+
+
+def run_matrix(runs):
+    """Each model, seed, snapshot and test of the project by its last runs, oldest first, so one that fails now and
+    then shows as a row with red in it. A cell is the node's status in that run, or None where the run didn't have it."""
+    runs = runs[::-1]
+    rows = {}
+    for i, r in enumerate(runs):
+        for x in r["results"] or []:
+            rows.setdefault(x["unique_id"], [None] * len(runs))[i] = x["status"]
+    kind = {"model": 0, "seed": 1, "snapshot": 2, "test": 3}
+    order = sorted(rows, key=lambda uid: (kind.get(uid.split(".")[0], 4), uid.split(".")[-1]))
+    return {"runs": [{"id": r["id"], "status": r["status"]} for r in runs],
+            "rows": [{"uid": uid, "name": uid.split(".")[-1], "kind": uid.split(".")[0], "cells": rows[uid]} for uid in order]}
+
+
+PROJECT_TABS = ("runs", "schedule", "lineage", "settings", "tokens")
+
+
+@app.get("/projects/{pid:int}")
+def project(request: Request, conn: DB, pid: int, tab: str = "runs", user=need("view", token=True)):
+    own_project(user, pid)
+    return project_page(request, conn, user, pid, tab)
+
+
+def project_page(request, conn, user, pid, tab="runs", webhook=None, new_token=None):
+    if tab not in PROJECT_TABS:
+        raise HTTPException(404, "No such tab")
+    if tab == "tokens" and "users.manage" not in user["perms"]:
+        raise HTTPException(403, "CI tokens need the permission to manage users")
+    p = conn.execute(PROJECTS + "WHERE p.id = %s", [pid]).fetchone()
+    if not p:
+        raise HTTPException(404, "No such project")
+    p["git_url"] = safe_url(p["git_url"])
+    data = {"tab": tab, "webhook": webhook, "new_token": new_token, "visible": sees_project(conn, user, p["target_schema"])}
+    if tab == "runs":
+        data["runs"] = conn.execute(RUNS + "WHERE r.project_id = %s ORDER BY r.id DESC LIMIT 50", [pid]).fetchall()
+        data["matrix"] = run_matrix(conn.execute(
+            "SELECT id, status, results FROM control.runs WHERE project_id = %s AND results IS NOT NULL "
+            "ORDER BY id DESC LIMIT %s", [pid, MATRIX_RUNS]).fetchall())
+    elif tab == "schedule":
+        data["schedules"] = conn.execute("SELECT id, cron, next_run_at FROM control.schedules WHERE project_id = %s "
+                                         "ORDER BY id", [pid]).fetchall()
+    elif tab == "lineage" and data["visible"]:  # the manifest shows the project's SQL, as on a run page
+        last = conn.execute("SELECT id, results, artifact_prefix FROM control.runs WHERE project_id = %s "
+                            "AND 'manifest.json' = ANY(artifacts) ORDER BY id DESC LIMIT 1", [pid]).fetchone()
+        data["lineage_run"], data["lineage"], data["lineage_error"] = last and last["id"], None, None
+        if last:
+            try:
+                data["lineage"] = lineage(manifest_graph(last["artifact_prefix"]), last["results"])
+            except (OSError, ValueError, KeyError) as e:
+                data["lineage_error"] = str(e).splitlines()[0] if str(e) else type(e).__name__
+    elif tab == "tokens":
+        data["tokens"] = conn.execute("SELECT id, name, hint, created_at, expires_at, expires_at <= now() AS expired, "
+                                      "last_used_at FROM control.api_tokens WHERE user_id = %s ORDER BY id DESC",
+                                      [p["service_user_id"]]).fetchall()
+    return page(request, "project.html", user, project=p, **data)
 
 
 @app.post("/projects")
@@ -994,7 +1203,7 @@ def create_project(request: Request, conn: DB, name: Annotated[str, Form()], git
         audit(conn, user["username"], "project.create", name, git_url=safe_url(git_url), git_ref=git_ref,
               target_schema=target_schema)
         sid, sname = add_service_account(conn, user["username"], pid, name)
-    return done(request, "/projects", id=pid, service_account={"id": sid, "username": sname})
+    return done(request, f"/projects/{pid}", id=pid, service_account={"id": sid, "username": sname})
 
 
 @app.post("/projects/{pid}/run")
@@ -1019,7 +1228,7 @@ def new_webhook_secret(request: Request, conn: DB, pid: int, user=need("projects
     hook = {"project": p["name"], "url": str(request.url_for("webhook", pid=pid)), "secret": secret}
     if wants_json(request):
         return JSONResponse(hook)
-    return projects_page(request, conn, user, webhook=hook)
+    return project_page(request, conn, user, pid, "settings", webhook=hook)
 
 
 WEBHOOK_MAX_BYTES = 25 * 1024 * 1024  # GitHub's own limit on a webhook payload
@@ -1092,18 +1301,18 @@ def create_schedule(request: Request, conn: DB, project_id: Annotated[int, Form(
         sid = conn.execute("INSERT INTO control.schedules (project_id, cron, next_run_at) VALUES (%s, %s, %s) "
                            "RETURNING id", [project_id, cron_expr, next_run]).fetchone()["id"]
         audit(conn, user["username"], "schedule.create", p["name"], schedule=sid, cron=cron_expr)
-    return done(request, "/projects", id=sid, next_run_at=next_run)
+    return done(request, f"/projects/{project_id}?tab=schedule", id=sid, next_run_at=next_run)
 
 
 @app.post("/schedules/{sid}/delete")
 def delete_schedule(request: Request, conn: DB, sid: int, user=need("projects.manage")):
     with conn.transaction():
         s = conn.execute("DELETE FROM control.schedules s USING control.projects p WHERE s.id = %s "
-                         "AND p.id = s.project_id RETURNING p.name, s.cron", [sid]).fetchone()
+                         "AND p.id = s.project_id RETURNING p.id, p.name, s.cron", [sid]).fetchone()
         if not s:
             raise HTTPException(404, "No such schedule")
         audit(conn, user["username"], "schedule.delete", s["name"], schedule=sid, cron=s["cron"])
-    return done(request, "/projects", ok=True)
+    return done(request, f"/projects/{s['id']}?tab=schedule", ok=True)
 
 
 # ---------- connectors ----------
@@ -1210,23 +1419,30 @@ def connectors(request: Request, conn: DB, user=need("connectors.manage")):
     return connectors_page(request, conn, user)
 
 
+@app.get("/connectors/new")
+def new_connector(request: Request, user=need("connectors.manage")):
+    return page(request, "connector_form.html", user, editing=None, types=CONNECTOR_TYPES, key_set=CONNECTOR_BOX is not None)
+
+
 @app.get("/connectors/{cid}")
 def connector(request: Request, conn: DB, cid: int, user=need("connectors.manage")):
-    return connectors_page(request, conn, user, editing=connector_or_404(conn, cid))
-
-
-def connectors_page(request, conn, user, editing=None):
-    rows = conn.execute("SELECT id, name, type, role, options, secret IS NOT NULL AS has_secret, enabled, created_at, "
-                        "updated_at FROM control.connectors ORDER BY name").fetchall()
-    return page(request, "connectors.html", user, connectors=rows, editing=editing, types=CONNECTOR_TYPES,
+    return page(request, "connector_form.html", user, editing=connector_or_404(conn, cid), types=CONNECTOR_TYPES,
                 key_set=CONNECTOR_BOX is not None)
+
+
+def connectors_page(request, conn, user):
+    rows = conn.execute("SELECT id, name, type, role, options, tables, secret IS NOT NULL AS has_secret, enabled, created_at, "
+                        "updated_at FROM control.connectors ORDER BY name").fetchall()
+    return page(request, "connectors.html", user, connectors=rows, types=CONNECTOR_TYPES, key_set=CONNECTOR_BOX is not None)
 
 
 @app.post("/connectors")
 def create_connector(request: Request, conn: DB, fields: Fields, user=need("connectors.manage")):
     name, ctype, role = (fields.get(k, "").strip() for k in ("name", "type", "role"))
-    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", name) or name in RESERVED_CATALOGS:
-        bad("The name must be lowercase letters, digits and underscores, and not " + ", ".join(RESERVED_CATALOGS))
+    # Not starting with _: DuckLake's own catalog database is attached as __ducklake_metadata_lake.
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", name) or name in RESERVED_CATALOGS:
+        bad("The name must be lowercase letters, digits and underscores, starting with a letter, and not "
+            + ", ".join(RESERVED_CATALOGS))
     if ctype not in CONNECTOR_TYPES:
         bad("Choose a connector type: " + ", ".join(CONNECTOR_TYPES))
     if role not in ("source", "destination"):
@@ -1272,6 +1488,96 @@ def update_connector(request: Request, conn: DB, cid: int, fields: Fields, user=
     return done(request, "/connectors", ok=True)
 
 
+# What a login may read, as the Quack servers mount it (quack/server.py LIST_TABLES), with what helps pick.
+BROWSE = """
+SELECT n.nspname AS schema, c.relname AS name,
+       CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table'
+                      ELSE 'table' END AS kind,
+       CASE WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples::bigint END AS rows,
+       (SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) FROM pg_attribute a
+        WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS columns
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%%'
+  AND has_table_privilege(c.oid, 'SELECT') AND (%(schema)s::text IS NULL OR n.nspname = %(schema)s)
+ORDER BY 1, 2 LIMIT %(limit)s
+"""
+BROWSE_LIMIT = 5000
+
+
+def browse_source(c, secret):
+    """List what a PostgreSQL connector's login can read, connecting from here with that login, read-only and
+    briefly. The password never leaves the server; an error names the host at most."""
+    o = c["options"]
+    with psycopg.connect(host=o["host"], port=o["port"], dbname=o["database"], user=o["user"],
+                         password=secret.get("password") or None, connect_timeout=5, autocommit=True,
+                         options="-c default_transaction_read_only=on -c statement_timeout=15000",
+                         application_name="limnos-browse", row_factory=dict_row) as pg:
+        return pg.execute(BROWSE, {"schema": o.get("schema"), "limit": BROWSE_LIMIT + 1}).fetchall()
+
+
+@app.get("/connectors/{cid}/tables")
+def connector_tables(request: Request, conn: DB, cid: int, user=need("connectors.manage")):
+    """Browse a PostgreSQL source and pick the tables to mount. Records when it was checked and what went wrong."""
+    c = conn.execute("SELECT id, name, type, role, options, secret, tables FROM control.connectors WHERE id = %s",
+                     [cid]).fetchone()
+    if not c:
+        raise HTTPException(404, "No such connector")
+    if c["type"] != "postgres" or c["role"] != "source":
+        bad("Only PostgreSQL sources can be browsed")
+    tables, error = [], None
+    try:
+        secret = json.loads(CONNECTOR_BOX.decrypt(c["secret"])) if c["secret"] and CONNECTOR_BOX else {}
+        tables = browse_source(c, secret)
+    except InvalidToken:
+        error = "Its secret was saved under another CONNECTOR_KEY: enter the password again"
+    except psycopg.Error as e:
+        error = (str(e).strip().splitlines() or [type(e).__name__])[0]
+    conn.execute("UPDATE control.connectors SET checked_at = now(), check_error = %s WHERE id = %s", [error, cid])
+    picked = {tuple(t) for t in c["tables"]} if c["tables"] is not None else None
+    for t in tables:
+        t["key"] = json.dumps([t["schema"], t["name"]])
+        t["picked"] = picked is None or (t["schema"], t["name"]) in picked
+    gone = sorted(picked - {(t["schema"], t["name"]) for t in tables}) if picked and not error else []
+    return page(request, "connector_tables.html", user, connector={k: c[k] for k in ("id", "name", "options")},
+                tables=tables[:BROWSE_LIMIT], more=len(tables) > BROWSE_LIMIT, all=picked is None, gone=gone,
+                error=error)
+
+
+@app.post("/connectors/{cid}/tables")
+async def pick_tables(request: Request, cid: int, user=need("connectors.manage")):
+    """Mount every table the login can read (mode=all), or only the tables ticked (each a JSON [schema, table])."""
+    form = await request.form()
+    if form.get("mode") == "all":
+        tables = None
+    else:
+        tables = []
+        for v in form.getlist("table"):
+            try:
+                t = json.loads(v)
+            except (TypeError, ValueError):
+                bad("A picked table is not valid")
+            if not (isinstance(t, list) and len(t) == 2 and all(isinstance(x, str) and 0 < len(x) <= 63 for x in t)):
+                bad("A picked table is not valid")
+            tables.append(t)
+        if len(tables) > BROWSE_LIMIT:
+            bad(f"Pick at most {BROWSE_LIMIT} tables, or mount them all")
+        tables = sorted(map(list, {tuple(t) for t in tables}))
+    return await run_in_threadpool(save_tables, request, cid, tables, user)
+
+
+def save_tables(request, cid, tables, user):
+    with connect() as conn, conn.transaction():
+        c = conn.execute("UPDATE control.connectors SET tables = %s, updated_at = now() WHERE id = %s "
+                         "AND type = 'postgres' AND role = 'source' RETURNING name",
+                         [None if tables is None else Jsonb(tables), cid]).fetchone()
+        if not c:
+            raise HTTPException(404, "No such PostgreSQL source")
+        audit(conn, user["username"], "connector.tables", c["name"],
+              tables="all" if tables is None else [".".join(t) for t in tables])
+    return done(request, f"/connectors/{cid}/tables", ok=True)
+
+
 @app.post("/connectors/{cid}/delete")
 def delete_connector(request: Request, conn: DB, cid: int, user=need("connectors.manage")):
     with conn.transaction():
@@ -1280,6 +1586,44 @@ def delete_connector(request: Request, conn: DB, cid: int, user=need("connectors
             raise HTTPException(404, "No such connector")
         audit(conn, user["username"], "connector.delete", c["name"])
     return done(request, "/connectors", ok=True)
+
+
+def sources_for(conn, user):
+    """The data sources outside the lake, for finding what exists and whom to ask for access. Everyone sees each
+    source's name, state and the roles that may read it; only those who may read it, or manage connectors, see its
+    tables and columns. Where it connects to and how is never shown here."""
+    sources = conn.execute(
+        "SELECT c.id, c.name, c.type, c.enabled, c.tables IS NOT NULL AS picked, c.checked_at, c.check_error, c.updated_at, "
+        "coalesce(array_agg(g.role ORDER BY g.role) FILTER (WHERE g.role IS NOT NULL), '{}') AS roles "
+        "FROM control.connectors c LEFT JOIN control.connector_grants g ON g.connector = c.name "
+        "WHERE c.role = 'source' GROUP BY c.id ORDER BY c.name").fetchall()
+    readable = {r["connector"] for r in conn.execute(
+        "SELECT DISTINCT g.connector FROM control.user_roles ur JOIN control.connector_grants g ON g.role = ur.role "
+        "WHERE ur.user_id = %s", [user["id"]]).fetchall()}
+    sees_all = bool(user["perms"] & {"connectors.manage", "platform.admin"})
+    for s in sources:
+        s["readable"] = sees_all or s["name"] in readable
+    error, mounts, columns = None, {}, {}
+    shown = [s["name"] for s in sources if s["readable"] and s["type"] == "postgres"]
+    try:
+        # shortcut: one Quack server answers for all; they refresh from the same rows, so differ for a moment at most.
+        mounts = {m["name"]: m for m in lake_query("SELECT * FROM memory.main.connector_mounts")}
+        if shown:
+            for r in lake_query("SELECT database_name AS c, schema_name AS s, table_name AS t, column_name, data_type "
+                                "FROM duckdb_columns() WHERE database_name IN (" + ", ".join(map(lit, shown)) + ") "
+                                "ORDER BY 1, 2, 3, column_index"):
+                columns.setdefault(r["c"], {}).setdefault((r["s"], r["t"]), []).append(r)
+    except Exception as e:
+        error = str(e).splitlines()[0]
+    manage = "connectors.manage" in user["perms"]
+    for s in sources:
+        s["mount"] = mounts.get(s["name"])
+        s["tables"] = [{"schema": k[0], "name": k[1], "columns": v} for k, v in columns.get(s["name"], {}).items()]
+        if not manage:  # errors can name the host and login
+            del s["checked_at"], s["check_error"]
+            if s["mount"]:
+                s["mount"] = {**s["mount"], "error": None}
+    return {"sources": sources, "error": error if manage else error and "unavailable", "manage": manage}
 
 
 RUNS = ("SELECT r.id, r.status, r.queued_at, r.started_at, r.finished_at, r.worker, r.requested_by, r.retry_of, "
@@ -1358,10 +1702,13 @@ def manifest_graph(prefix):
     for uid, n in nodes.items():
         kind = n["resource_type"]
         name = f"{n['source_name']}.{n['name']}" if kind == "source" else n["name"]
-        table = (n.get("config") or {}).get("materialized") not in ("view", "ephemeral") and n.get("database") == "lake"
+        table = (n.get("config") or {}).get("materialized") != "ephemeral" and n.get("database") == "lake"  # views have pages too
         boxes.append({"uid": uid, "kind": kind, "x": at[uid][0], "y": at[uid][1], "tests": tested.get(uid, []),
+                      "parents": parents[uid], "name": name,
+                      "relation": f"{n['schema']}.{n.get('identifier') or n.get('alias') or n['name']}".lower()
+                                  if n.get("database") == "lake" else None,  # what it builds in the lake, view or table
                       "label": name if len(name) <= 22 else name[:21] + "…",  # what fits in a box at 12px mono
-                      "href": f"/lake/{quote(n['schema'], safe='')}/{quote(n.get('identifier') or n.get('alias') or n['name'], safe='')}"
+                      "href": f"/data/lake/{quote(n['schema'], safe='')}/{quote(n.get('identifier') or n.get('alias') or n['name'], safe='')}"
                               if table else None})
     # shortcut: an edge that skips a column runs straight behind boxes in between; route around them if that misleads
     edges = [f"M{at[p][0] + NODE_W} {at[p][1] + NODE_H / 2} C{at[p][0] + NODE_W + COL_GAP / 2} {at[p][1] + NODE_H / 2} "
@@ -1450,38 +1797,169 @@ def lake_tables():
 
 
 @app.get("/lake")
-def lake(request: Request, user=need("view")):
-    try:
-        tables, error = lake_tables(), None
-    except Exception as e:
-        tables, error = [], str(e).splitlines()[0]
-    return page(request, "lake.html", user, tables=tables, error=error)
+def lake():
+    return RedirectResponse("/data/lake", 307)  # the Data page replaced Lake; old links and bookmarks still land
 
 
 @app.get("/lake/{schema}/{table}")
-def lake_table(request: Request, schema: str, table: str, user=need("view")):
+def lake_table(schema: str, table: str):
+    return RedirectResponse(f"/data/lake/{quote(schema, safe='')}/{quote(table, safe='')}?tab=history", 307)
+
+
+@app.get("/catalog")
+def catalog():
+    return RedirectResponse("/data", 307)
+
+
+# ---------- Data: the lake and the sources as one catalog → schema → table tree ----------
+
+def lake_grants(conn, user):
+    """What the user may read in the lake, as the coordinator decides it: None for everything (a platform admin skips
+    grant checks there too), else (schema, table) pairs in lower case, with table None for a whole schema."""
+    if "platform.admin" in user["perms"]:
+        return None
+    return {(r["s"], r["t"]) for r in conn.execute(
+        "SELECT DISTINCT lower(g.schema_name) AS s, lower(g.table_name) AS t FROM control.user_roles ur "
+        "JOIN control.data_grants g ON g.role = ur.role WHERE ur.user_id = %s", [user["id"]]).fetchall()}
+
+
+def may_read(grants, schema, table):
+    return grants is None or (schema.lower(), None) in grants or (schema.lower(), table.lower()) in grants
+
+
+def explorer(conn, user):
+    """The tree: every lake table and view by name, as the Lake page listed them; columns only of what the user may
+    read; and the sources as sources_for() shows them. Also a flat list of every column shown, for ⌘K."""
     try:
-        if not any((t["schema_name"], t["table_name"], t["kind"]) == (schema, table, "table") for t in lake_tables()):
-            raise HTTPException(404, "No such table in the lake")
-        # A snapshot's changes name the table as schema.table when it is created and by its DuckLake
-        # table id afterwards; the id comes from the catalog's metadata tables.
-        snapshots = lake_query(f"""
-            WITH t AS (
-                SELECT t.table_id::VARCHAR AS id
-                FROM __ducklake_metadata_lake.ducklake_table t
-                JOIN __ducklake_metadata_lake.ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
-                WHERE s.schema_name = {lit(schema)} AND t.table_name = {lit(table)} AND t.end_snapshot IS NULL)
-            SELECT snapshot_id, snapshot_time, changes FROM lake.snapshots()
-            WHERE list_has_any(flatten(map_values(changes)), [{lit(f'{schema}.{table}')}, (SELECT id FROM t)])
-            ORDER BY snapshot_id DESC""")
-        error = None
-    except HTTPException:
-        raise
+        tables, lake_error = lake_tables(), None
     except Exception as e:
-        snapshots, error = [], str(e).splitlines()[0]
-    for s in snapshots:
-        s["changes"] = dict(s["changes"])
-    return page(request, "table.html", user, schema=schema, table=table, snapshots=snapshots, error=error)
+        tables, lake_error = [], str(e).splitlines()[0]
+    grants, lake_columns = lake_grants(conn, user), {}
+    for t in tables:
+        t["readable"] = may_read(grants, t["schema_name"], t["table_name"])
+    if any(t["readable"] for t in tables):
+        try:
+            # shortcut: reads every lake column and drops the unreadable ones here; filter in SQL if lakes grow large
+            for c in lake_query("SELECT schema_name AS s, table_name AS t, column_name, data_type FROM duckdb_columns() "
+                                "WHERE database_name = 'lake' ORDER BY 1, 2, column_index"):
+                if may_read(grants, c["s"], c["t"]):
+                    lake_columns.setdefault((c["s"], c["t"]), []).append(c)
+        except Exception as e:
+            lake_error = str(e).splitlines()[0]
+    for t in tables:
+        t["columns"] = lake_columns.get((t["schema_name"], t["table_name"]), [])
+    found = sources_for(conn, user)
+    schemas = {}
+    for t in tables:
+        schemas.setdefault(t["schema_name"], []).append(t)
+    columns = [{"catalog": "lake", "schema": t["schema_name"], "table": t["table_name"], "column": c["column_name"],
+                "type": c["data_type"]} for t in tables for c in t["columns"]]
+    columns += [{"catalog": s["name"], "schema": t["schema"], "table": t["name"], "column": c["column_name"],
+                 "type": c["data_type"]} for s in found["sources"] for t in s["tables"] for c in t["columns"]]
+    return {"tables": tables, "schemas": schemas, "lake_error": lake_error, "columns": columns, **found}
+
+
+@app.get("/data")
+def data(request: Request, conn: DB, user=need("view")):
+    return page(request, "data.html", user, current=None, **explorer(conn, user))
+
+
+@app.get("/data/{catalog}")
+def data_catalog(request: Request, conn: DB, catalog: str, user=need("view")):
+    tree = explorer(conn, user)
+    if catalog != "lake" and catalog not in {s["name"] for s in tree["sources"]}:
+        raise HTTPException(404, "No such catalog")
+    return page(request, "data.html", user, current=catalog, **tree)
+
+
+TABLE_TABS = ("columns", "preview", "history", "permissions", "lineage")
+PREVIEW_ROWS = 100
+
+
+@app.get("/data/{catalog}/{schema}/{table}")
+def data_table(request: Request, conn: DB, catalog: str, schema: str, table: str, user=need("view")):
+    """One table or view, in tabs. Preview runs as the signed-in user, so it shows what their grants allow and no more;
+    lineage comes from the manifest of the latest run that built it, for those who may see that run's artifacts."""
+    tree = explorer(conn, user)
+    source = None
+    if catalog == "lake":
+        found = next((t for t in tree["tables"] if (t["schema_name"], t["table_name"]) == (schema, table)), None)
+        if not found:
+            raise HTTPException(404, "No such table in the lake")
+        kind, readable, columns = found["kind"], found["readable"], found["columns"]
+    else:
+        source = next((s for s in tree["sources"] if s["name"] == catalog), None)
+        found = source and next((t for t in source["tables"] if (t["schema"], t["name"]) == (schema, table)), None)
+        if not found:  # a source's tables show only to those who may read it, so unknown and unreadable look alike
+            raise HTTPException(404, "No such table in this source, or you can't read it")
+        kind, readable, columns = "table", True, found["columns"]
+    tab = request.query_params.get("tab")
+    tab = tab if tab in TABLE_TABS else "columns"
+    out = {"catalog": catalog, "schema": schema, "table": table, "kind": kind, "readable": readable, "columns": columns,
+           "tab": tab, "snapshots": [], "error": None, "preview": None, "preview_error": None, "lineage": None,
+           "lineage_error": None}
+    if catalog == "lake" and kind == "table":
+        try:
+            # A snapshot's changes name the table as schema.table when it is created and by its DuckLake
+            # table id afterwards; the id comes from the catalog's metadata tables.
+            out["snapshots"] = lake_query(f"""
+                WITH t AS (
+                    SELECT t.table_id::VARCHAR AS id
+                    FROM __ducklake_metadata_lake.ducklake_table t
+                    JOIN __ducklake_metadata_lake.ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+                    WHERE s.schema_name = {lit(schema)} AND t.table_name = {lit(table)} AND t.end_snapshot IS NULL)
+                SELECT snapshot_id, snapshot_time, changes FROM lake.snapshots()
+                WHERE list_has_any(flatten(map_values(changes)), [{lit(f'{schema}.{table}')}, (SELECT id FROM t)])
+                ORDER BY snapshot_id DESC""")
+        except Exception as e:
+            out["error"] = str(e).splitlines()[0]
+        for s in out["snapshots"]:
+            s["changes"] = dict(s["changes"])
+    if catalog == "lake":
+        out["grants"] = conn.execute(
+            "SELECT role, table_name, privilege FROM control.data_grants WHERE lower(schema_name) = lower(%s) "
+            "AND (table_name IS NULL OR lower(table_name) = lower(%s)) ORDER BY role, table_name NULLS FIRST",
+            [schema, table]).fetchall()
+    else:
+        out["grants"] = [{"role": r, "table_name": None, "privilege": "read"} for r in source["roles"]]
+    if tab == "preview":
+        if "sql.run" not in user["perms"]:
+            out["preview_error"] = "Previewing runs SQL as you, which needs a role with Run SQL."
+        else:
+            name = ".".join('"' + p.replace('"', '""') + '"' for p in (catalog, schema, table))
+            try:
+                cols, rows, _ = run_query(session_token(conn, request, user), f"SELECT * FROM {name} LIMIT {PREVIEW_ROWS}")
+                out["preview"] = {"columns": cols, "rows": rows}
+            except Exception as e:
+                out["preview_error"] = str(e).splitlines()[0]
+    if tab == "lineage" and catalog == "lake":
+        out["lineage"], out["lineage_error"] = table_lineage(conn, user, schema, table)
+    return page(request, "data_table.html", user, **out, **{k: tree[k] for k in ("schemas", "sources", "manage")})
+
+
+def table_lineage(conn, user, schema, table):
+    """What the table is built from and what is built from it, from the manifest of the latest finished run, of any
+    project whose run artifacts the user may see, that built it. (None, None) when no such run built it."""
+    relation = f"{schema}.{table}".lower()
+    for r in conn.execute("SELECT DISTINCT ON (r.project_id) r.id, r.project_id, r.artifact_prefix, r.finished_at, "
+                          "p.name AS project, p.target_schema FROM control.runs r JOIN control.projects p ON p.id = r.project_id "
+                          "WHERE r.status IN ('success', 'failed') AND 'manifest.json' = ANY (r.artifacts) "
+                          "ORDER BY r.project_id, r.id DESC").fetchall():
+        if user["kind"] == "service" and user["project_id"] != r["project_id"]:
+            continue
+        if not sees_project(conn, user, r["target_schema"]):
+            continue
+        try:
+            graph = manifest_graph(r["artifact_prefix"])
+        except (OSError, ValueError, KeyError) as e:
+            return None, f"run #{r['id']}: " + (str(e).splitlines()[0] if str(e) else type(e).__name__)
+        boxes = {b["uid"]: b for b in graph["boxes"]}
+        me = next((b for b in graph["boxes"] if b["relation"] == relation), None)
+        if me:
+            return {"run": r["id"], "project": r["project"], "finished_at": r["finished_at"], "node": me["name"],
+                    "upstream": [boxes[p] for p in me["parents"]],
+                    "downstream": [b for b in graph["boxes"] if me["uid"] in b["parents"]]}, None
+    return None, None
 
 
 # ---------- the Queries page: SQL as the signed-in user ----------
@@ -1529,11 +2007,22 @@ def run_query(token, sql):
 HISTORY_ROWS = 100
 
 
-def history(conn, user):
-    """The latest statements the gateways logged: the user's own, or with platform.admin everyone's."""
-    return conn.execute("SELECT id, at, username, token_id, sql, rows, duration_ms, refused, error "
-                        "FROM control.statement_log WHERE user_id = %s OR %s ORDER BY at DESC, id DESC LIMIT %s",
-                        [user["id"], "platform.admin" in user["perms"], HISTORY_ROWS]).fetchall()
+OUTCOMES = {"ok": "NOT refused AND error IS NULL", "failed": "NOT refused AND error IS NOT NULL", "refused": "refused"}
+
+
+def history(conn, user, by="", outcome="", worker=""):
+    """The latest statements the gateways logged: the user's own, or with platform.admin everyone's, narrowed to
+    one user (by), outcome or worker when given."""
+    where, args = ["(user_id = %s OR %s)"], [user["id"], "platform.admin" in user["perms"]]
+    if by:
+        where.append("username = %s"), args.append(by)
+    if outcome in OUTCOMES:
+        where.append(OUTCOMES[outcome])
+    if worker:
+        where.append("quack = %s"), args.append(worker)
+    return conn.execute("SELECT id, at, username, token_id, sql, rows, duration_ms, refused, error, quack "
+                        f"FROM control.statement_log WHERE {' AND '.join(where)} ORDER BY at DESC, id DESC LIMIT %s",
+                        args + [HISTORY_ROWS]).fetchall()
 
 
 def browse(token):
@@ -1548,6 +2037,7 @@ def browse(token):
 
 
 def queries_page(request, conn, user, sql="", result=None, error=None, notice=None):
+    f = {k: request.query_params.get(k, "") for k in ("user", "outcome", "worker")}
     try:
         tables, tables_error = browse(session_token(conn, request, user)), None
     except Exception as e:
@@ -1556,23 +2046,27 @@ def queries_page(request, conn, user, sql="", result=None, error=None, notice=No
                          [user["id"]]).fetchall()
     return page(request, "queries.html", user, sql=sql, result=result, error=error, notice=notice, max_rows=QUERY_ROWS,
                 tables=tables, tables_error=tables_error, saved=saved,
-                history=history(conn, user), everyone="platform.admin" in user["perms"], keep_days=STATEMENT_LOG_DAYS)
+                history=history(conn, user, f["user"], f["outcome"], f["worker"]), filters=f,
+                workers=[r["quack"] for r in conn.execute(
+                    "SELECT DISTINCT quack FROM control.statement_log WHERE quack IS NOT NULL AND (user_id = %s OR %s) "
+                    "AND at > now() - interval '1 day' ORDER BY 1", [user["id"], "platform.admin" in user["perms"]]).fetchall()],
+                everyone="platform.admin" in user["perms"], keep_days=STATEMENT_LOG_DAYS)
 
 
 @app.get("/queries")
-def queries(request: Request, conn: DB, saved: int | None = None, user=need("sql.run")):
-    """With ?saved=<id>, one of the user's saved statements is put in the editor."""
+def queries(request: Request, conn: DB, saved: int | None = None, sql: str = "", user=need("sql.run")):
+    """With ?saved=<id>, one of the user's saved statements is put in the editor; with ?sql=, that text (not run)."""
     row = saved and conn.execute("SELECT sql FROM control.saved_queries WHERE id = %s AND user_id = %s",
                                  [saved, user["id"]]).fetchone()
     if saved and not row:
         raise HTTPException(404, "No such saved query")
-    return queries_page(request, conn, user, sql=row["sql"] if row else "")
+    return queries_page(request, conn, user, sql=row["sql"] if row else sql[:10000])
 
 
 @app.post("/queries")
 def run_sql(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("sql.run")):
     if not sql.strip():
-        bad("Write a statement to run")
+        bad("Write a query to run")
     result = error = None
     try:
         columns, rows, truncated = run_query(session_token(conn, request, user), sql)
@@ -1582,11 +2076,63 @@ def run_sql(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("
     return queries_page(request, conn, user, sql=sql, result=result, error=error)
 
 
+@app.post("/queries/run")
+def run_sql_only(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("sql.run")):
+    """The Queries page's editor runs through here: the result alone, as JSON, without the rest of the page."""
+    if not sql.strip():
+        bad("Write a query to run")
+    try:
+        columns, rows, truncated = run_query(session_token(conn, request, user), sql)
+        return JSONResponse(jsonable_encoder({"result": {"columns": columns, "rows": rows, "truncated": truncated}, "error": None}))
+    except Exception as e:
+        return JSONResponse({"result": None, "error": str(e).splitlines()[0]})
+
+
+@app.post("/queries/cancel")
+def cancel_sql(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("sql.run")):
+    """Cancel the user's own running statements with exactly this SQL, as Kill does on Compute. A coordinator reports
+    what runs every two seconds, so for a moment after it starts a statement isn't found yet: the page asks again.
+    shortcut: the same SQL running twice for the same user, from here and a client, is cancelled in both."""
+    live = conn.execute("SELECT g.gateway, q->>'id' AS id FROM control.gateways g, jsonb_array_elements(g.queries) q "
+                        "WHERE g.seen_at > now() - interval '10 seconds' AND (q->>'user_id')::bigint = %s AND q->>'sql' = %s",
+                        [user["id"], sql[:4000]]).fetchall()
+    if not live:
+        raise HTTPException(404, "Not running, or not reported by its coordinator yet")
+    for q in live:
+        conn.execute("INSERT INTO control.query_kills (gateway, query_id, requested_by) VALUES (%s, %s, %s) "
+                     "ON CONFLICT DO NOTHING", [q["gateway"], q["id"], user["username"]])
+    audit(conn, user["username"], "query.kill", user["username"], sql=sql[:300])
+    return JSONResponse({"cancelled": len(live)})
+
+
+@app.get("/queries/{qid}")
+def query_detail(request: Request, conn: DB, qid: int, user=need("sql.run")):
+    """One statement from the log, whole: the user's own, or with platform.admin anyone's."""
+    row = conn.execute("SELECT l.id, l.at, l.username, l.token_id, t.name AS token, l.sql, l.rows, l.duration_ms, l.refused, "
+                       "l.error, l.quack FROM control.statement_log l LEFT JOIN control.api_tokens t ON t.id = l.token_id "
+                       "WHERE l.id = %s AND (l.user_id = %s OR %s)",
+                       [qid, user["id"], "platform.admin" in user["perms"]]).fetchone()
+    if not row:
+        raise HTTPException(404, "No such query in your history")
+    return page(request, "query.html", user, query=row)
+
+
+CODEMIRROR = (Path(__file__).with_name("templates") / "vendor" / "codemirror-5.65.21.js").read_bytes()
+
+
+@app.get("/vendor/codemirror-5.65.21.js")
+def codemirror():
+    """The SQL editor's library, about 490 KB: served once and cached for good, as its name changes with its version,
+    rather than inlined like DataTables into every Queries page."""
+    return Response(CODEMIRROR, media_type="text/javascript; charset=utf-8",
+                    headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
+
+
 @app.post("/queries/csv")
 def download_csv(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("sql.run")):
     """The whole result as CSV, streamed batch by batch, so it has no row limit and isn't held in memory."""
     if not sql.strip():
-        bad("Write a statement to run")
+        bad("Write a query to run")
     c = flightsql.connect(env["GATEWAY_URI"], autocommit=True, db_kwargs={
         "adbc.flight.sql.authorization_header": f"Bearer {session_token(conn, request, user)}"})
     try:
@@ -1625,7 +2171,7 @@ def save_query(request: Request, conn: DB, sql: Annotated[str, Form()], name: An
     """Save the editor's statement under a name; the same name again replaces it."""
     name = name.strip()
     if not sql.strip() or not 1 <= len(name) <= 100:
-        bad("Give the statement and a name of 1 to 100 characters")
+        bad("Give the query and a name of 1 to 100 characters")
     conn.execute("INSERT INTO control.saved_queries (user_id, name, sql) VALUES (%s, %s, %s) ON CONFLICT (user_id, name) "
                  "DO UPDATE SET sql = excluded.sql, saved_at = now()", [user["id"], name, sql])
     return queries_page(request, conn, user, sql=sql, notice=f"Saved as “{name}”.")
@@ -1712,7 +2258,7 @@ def kill_query(request: Request, conn: DB, gateway: Annotated[str, Form()], quer
                        "WHERE g.gateway = %s AND q->>'id' = %s", [gateway, query]).fetchone()
     # One answer whether it is gone or someone else's, so ids tell nothing.
     if not row or not ("platform.admin" in user["perms"] or row["q"]["user_id"] == user["id"]):
-        raise HTTPException(404, "No such running statement: it may have just finished")
+        raise HTTPException(404, "No such running query: it may have just finished")
     conn.execute("INSERT INTO control.query_kills (gateway, query_id, requested_by) VALUES (%s, %s, %s) "
                  "ON CONFLICT DO NOTHING", [gateway, query, user["username"]])
     audit(conn, user["username"], "query.kill", row["q"]["username"], gateway=gateway, sql=row["q"]["sql"][:300])
@@ -1825,7 +2371,7 @@ def create_project_token(request: Request, conn: DB, pid: int, name: Annotated[s
     new = issue_token(conn, user["username"], p["service_user_id"], p["username"], name, expires_minutes)
     if wants_json(request):
         return JSONResponse(jsonable_encoder({**new, "username": p["username"]}))
-    return tokens_page(request, conn, user, new_token=new)
+    return project_page(request, conn, user, pid, "tokens", new_token=new)
 
 
 @app.post("/tokens/{tid}/revoke")
@@ -1870,10 +2416,50 @@ def clean_permissions(perms):
 def roles(request: Request, conn: DB, user=need("users.manage")):
     grants = conn.execute("SELECT id, role, schema_name, table_name, privilege FROM control.data_grants "
                           "ORDER BY role, schema_name, table_name NULLS FIRST, privilege").fetchall()
+    sources = conn.execute("SELECT g.role, g.connector FROM control.connector_grants g ORDER BY 1, 2").fetchall()
     rows = all_roles(conn)
     for r in rows:
         r["grants"] = [g for g in grants if g["role"] == r["name"]]
-    return page(request, "roles.html", user, roles=rows)
+        r["sources"] = [g["connector"] for g in sources if g["role"] == r["name"]]
+    connectors = [c["name"] for c in conn.execute(
+        "SELECT name FROM control.connectors WHERE role = 'source' ORDER BY name").fetchall()]
+    return page(request, "roles.html", user, roles=rows, connectors=connectors)
+
+
+@app.get("/roles/{name}")
+def role(request: Request, conn: DB, name: str, user=need("users.manage")):
+    r = role_or_404(conn, name)
+    grants = conn.execute("SELECT id, schema_name, table_name, privilege FROM control.data_grants WHERE role = %s "
+                          "ORDER BY schema_name, table_name NULLS FIRST, privilege", [name]).fetchall()
+    sources = [g["connector"] for g in conn.execute(
+        "SELECT connector FROM control.connector_grants WHERE role = %s ORDER BY 1", [name]).fetchall()]
+    members = conn.execute("SELECT u.id, u.username, u.kind, u.disabled FROM control.user_roles ur "
+                           "JOIN control.users u ON u.id = ur.user_id WHERE ur.role = %s ORDER BY u.username", [name]).fetchall()
+    connectors = [c["name"] for c in conn.execute(
+        "SELECT name FROM control.connectors WHERE role = 'source' ORDER BY name").fetchall()]
+    reach, reach_error = role_reach(grants), None
+    try:
+        tables = lake_tables()
+    except Exception as e:
+        tables, reach_error = [], str(e).splitlines()[0]
+    can = [{**t, "privilege": reach(t["schema_name"], t["table_name"])} for t in tables]
+    return page(request, "role.html", user, role=r, grants=grants, sources=sources, members=members,
+                connectors=connectors, reads=[t for t in can if t["privilege"]], reads_error=reach_error,
+                unmatched=[g for g in grants if not any(t["privilege"] and grant_covers(g, t) for t in can)])
+
+
+def grant_covers(g, t):
+    """Whether a data grant reaches a lake table; the coordinator compares names in lower case."""
+    return (g["schema_name"].lower() == t["schema_name"].lower()
+            and (g["table_name"] is None or g["table_name"].lower() == t["table_name"].lower()))
+
+
+def role_reach(grants):
+    """For a lake table, what the role's grants allow on it: 'write' (read and write), 'read', or None."""
+    def reach(schema, table):
+        found = {g["privilege"] for g in grants if grant_covers(g, {"schema_name": schema, "table_name": table})}
+        return "write" if "write" in found else "read" if found else None
+    return reach
 
 
 @app.post("/roles")
@@ -1889,7 +2475,7 @@ def create_role(request: Request, conn: DB, name: Annotated[str, Form()], label:
             raise HTTPException(409, "A role with that name exists")
         conn.execute("INSERT INTO control.roles (name, label, permissions) VALUES (%s, %s, %s)", [name, label, permissions])
         audit(conn, user["username"], "role.create", name, label=label, permissions=permissions)
-    return done(request, "/roles", name=name)
+    return done(request, f"/roles/{name}", name=name)
 
 
 @app.post("/roles/{name}/permissions")
@@ -1900,7 +2486,7 @@ def set_role_permissions(request: Request, conn: DB, name: str, permissions: Ann
         role = role_or_404(conn, name, custom=True)
         conn.execute("UPDATE control.roles SET permissions = %s WHERE name = %s", [permissions, name])
         audit(conn, user["username"], "role.permissions", name, before=role["permissions"], after=permissions)
-    return done(request, "/roles", ok=True)
+    return done(request, f"/roles/{name}", ok=True)
 
 
 @app.post("/roles/{name}/delete")
@@ -1928,7 +2514,31 @@ def add_grant(request: Request, conn: DB, name: str, schema: Annotated[str, Form
         if not row:
             raise HTTPException(409, "The role already has that grant")
         audit(conn, user["username"], "grant.add", name, schema=schema, table=table, privilege=privilege)
-    return done(request, "/roles", id=row["id"])
+    return done(request, f"/roles/{name}", id=row["id"])
+
+
+@app.post("/roles/{name}/connector-grants")
+def add_connector_grant(request: Request, conn: DB, name: str, connector: Annotated[str, Form()],
+                        user=need("users.manage")):
+    with conn.transaction():
+        role_or_404(conn, name)
+        if not conn.execute("SELECT 1 FROM control.connectors WHERE name = %s AND role = 'source'", [connector]).fetchone():
+            bad("Choose a source connector")
+        if not conn.execute("INSERT INTO control.connector_grants (role, connector) VALUES (%s, %s) "
+                            "ON CONFLICT DO NOTHING RETURNING role", [name, connector]).fetchone():
+            raise HTTPException(409, "The role already reads that connector")
+        audit(conn, user["username"], "grant.add", name, connector=connector, privilege="read")
+    return done(request, f"/roles/{name}", ok=True)
+
+
+@app.post("/roles/{name}/connector-grants/{connector}/delete")
+def delete_connector_grant(request: Request, conn: DB, name: str, connector: str, user=need("users.manage")):
+    with conn.transaction():
+        if not conn.execute("DELETE FROM control.connector_grants WHERE role = %s AND connector = %s RETURNING role",
+                            [name, connector]).fetchone():
+            raise HTTPException(404, "No such grant")
+        audit(conn, user["username"], "grant.remove", name, connector=connector, privilege="read")
+    return done(request, f"/roles/{name}", ok=True)
 
 
 @app.post("/grants/{gid}/delete")
@@ -1940,4 +2550,4 @@ def delete_grant(request: Request, conn: DB, gid: int, user=need("users.manage")
             raise HTTPException(404, "No such grant")
         audit(conn, user["username"], "grant.remove", g["role"], schema=g["schema_name"], table=g["table_name"],
               privilege=g["privilege"])
-    return done(request, "/roles", ok=True)
+    return done(request, f"/roles/{g['role']}", ok=True)

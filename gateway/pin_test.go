@@ -64,17 +64,17 @@ func TestTakePins(t *testing.T) {
 	a, b := &quackServer{uri: "a", slots: 3, open: none}, &quackServer{uri: "b", slots: 3, open: none}
 	p := newPool([]*quackServer{a, b}, 50*time.Millisecond)
 	ctx := context.Background()
-	s1, _ := p.acquireFor(ctx, true)
-	s2, _ := p.acquireFor(ctx, true)
+	s1, _ := p.acquireFor(ctx, usePin)
+	s2, _ := p.acquireFor(ctx, usePin)
 	if s1.srv == s2.srv {
 		t.Fatal("second model went to the server already running one")
 	}
-	s3, _ := p.acquireFor(ctx, true)
-	s4, _ := p.acquireFor(ctx, true)
+	s3, _ := p.acquireFor(ctx, usePin)
+	s4, _ := p.acquireFor(ctx, usePin)
 	if s3.srv == s4.srv || a.pins != 2 || b.pins != 2 {
 		t.Fatalf("pins a %d, b %d; want 2 each", a.pins, b.pins)
 	}
-	if _, err := p.acquireFor(ctx, true); err == nil {
+	if _, err := p.acquireFor(ctx, usePin); err == nil {
 		t.Fatal("a fifth model was pinned: each server must keep a slot for other statements")
 	}
 	plain, err := p.acquire(ctx)
@@ -82,7 +82,7 @@ func TestTakePins(t *testing.T) {
 		t.Fatalf("a plain statement found no slot beside the pins: %v", err)
 	}
 	got := make(chan *slot)
-	go func() { s, _ := p.acquireFor(ctx, true); got <- s }() // waits: both servers are at their cap
+	go func() { s, _ := p.acquireFor(ctx, usePin); got <- s }() // waits: both servers are at their cap
 	for p.mu.Lock(); len(p.waiters) == 0; p.mu.Lock() {
 		p.mu.Unlock()
 		time.Sleep(time.Millisecond)
@@ -105,7 +105,7 @@ func TestReapIdlePin(t *testing.T) {
 	srv := &quackServer{uri: "a", slots: 2, open: func() (*sql.DB, error) { return db, nil }}
 	p := newPool([]*quackServer{srv}, time.Second)
 	s := &server{pool: p, pins: newPins(p)}
-	sl, _ := p.acquireFor(context.Background(), true)
+	sl, _ := p.acquireFor(context.Background(), usePin)
 	conn, err := sl.db.Conn(context.Background())
 	if err != nil {
 		t.Fatal(err)

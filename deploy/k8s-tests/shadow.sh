@@ -69,7 +69,8 @@ helm install limnos $chart -n "$shadow" $small $images --wait=watcher --wait-for
   --set postgresql.enabled=true --set s3.endpoint=limnos-s3.$live.svc:9000 \
   --set secrets.s3AccessKey="$(secret "$live" limnos-secrets s3-access-key)" \
   --set secrets.s3SecretKey="$(secret "$live" limnos-secrets s3-secret-key)" \
-  --set quack.replicas=0 --set gateway.replicas=0 --set worker.replicas=0 --set control.replicas=0 > /dev/null
+  --set quack.replicas=0 --set gateway.replicas=0 --set worker.replicas=0 --set control.replicas=0 \
+  --set control.lakeMaintenanceHours=0 > /dev/null
 
 stage "3. restore the latest backup into the shadow's PostgreSQL"
 kubectl -n "$shadow" create job restore-copy --from=cronjob/limnos-restore > /dev/null

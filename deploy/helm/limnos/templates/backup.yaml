@@ -60,7 +60,7 @@ spec:
 ---
 # Catalog restore. Never runs on its own (suspended); it is the template for a one-off Job that
 # restores the latest backup, or the one named in its BACKUP variable. Stop the catalog's users first.
-# See "Backing up the catalog" in the README.
+# See "Backing up the catalog" in docs/operations.md.
 apiVersion: batch/v1
 kind: CronJob
 metadata:

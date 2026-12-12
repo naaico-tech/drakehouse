@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% import "macros.html" as ui %}
+{% block title %}{{ schema }}.{{ table }}{% endblock %}
+{% block main %}
+{% set base = '/data/' ~ (catalog | urlencode) ~ '/' ~ (schema | urlencode) ~ '/' ~ (table | urlencode) %}
+<div class="data-layout">
+{{ ui.tree(schemas, sources, manage, (catalog, schema, table)) }}
+<div>
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/data">Data</a> <span aria-hidden="true">›</span>
+  <a href="/data/{{ catalog | urlencode }}">{{ catalog }}</a> <span aria-hidden="true">›</span> {{ schema }} <span aria-hidden="true">›</span>
+  <span aria-current="page">{{ table }}</span></nav>
+<div class="page-head"><h1>{{ schema }}.{{ table }}{% if kind == 'view' %} <span class="badge">view</span>{% endif %}</h1>
+  {% if readable and 'sql.run' in me.perms %}<a class="button" href="/queries?sql={{ ('SELECT * FROM "' ~ catalog ~ '"."' ~ schema ~ '"."' ~ table ~ '" LIMIT 100') | urlencode }}">Query</a>{% endif %}</div>
+{% set items = [('columns', base ~ '?tab=columns', 'Columns'), ('preview', base ~ '?tab=preview', 'Preview')] %}
+{% if catalog == 'lake' and kind == 'table' %}{% set items = items + [('history', base ~ '?tab=history', 'History')] %}{% endif %}
+{% set items = items + [('permissions', base ~ '?tab=permissions', 'Permissions')] %}
+{% if catalog == 'lake' %}{% set items = items + [('lineage', base ~ '?tab=lineage', 'Lineage')] %}{% endif %}
+{{ ui.tabs(items, tab) }}
+
+{% if tab == 'columns' %}
+<h2 class="visually-hidden">Columns</h2>
+{% if columns %}
+<table data-table>
+  <thead><tr><th>#</th><th>Column</th><th data-dh-filter>Type</th></tr></thead>
+  <tbody>{% for c in columns %}<tr><td class="num">{{ loop.index }}</td><td><code>{{ c.column_name }}</code></td><td>{{ c.data_type | lower }}</td></tr>{% endfor %}</tbody>
+</table>
+{% elif not readable %}
+<p class="muted">You can't read this table, so its columns aren't shown. The Permissions tab lists the roles that can.</p>
+{% else %}
+<p class="muted">No columns could be read{% if error %}: {{ error }}{% endif %}.</p>
+{% endif %}
+
+{% elif tab == 'preview' %}
+<h2 class="visually-hidden">Preview</h2>
+<p class="muted">The first rows, read through the coordinator as you, so your grants apply as in any SQL client.</p>
+{% if preview_error %}<p class="error" role="alert">{{ preview_error }}</p>
+{% elif preview and preview.rows %}
+<div class="scroll"><table>
+  <tr>{% for c in preview.columns %}<th>{{ c }}</th>{% endfor %}</tr>
+  {% for r in preview.rows %}<tr>{% for v in r %}<td>{% if v is none %}<span class="muted">null</span>{% else %}{{ v }}{% endif %}</td>{% endfor %}</tr>{% endfor %}
+</table></div>
+<p class="muted">{{ preview.rows | length }} row{{ '' if preview.rows | length == 1 else 's' }}, at most 100.</p>
+{% else %}
+<p class="muted">The table is empty.</p>
+{% endif %}
+
+{% elif tab == 'history' %}
+<h2 class="visually-hidden">History</h2>
+{% if error %}<p class="error" role="alert">Could not read the snapshots through the coordinator: {{ error }}</p>{% endif %}
+{% if snapshots %}
+<table data-table>
+  <thead><tr><th>Snapshot</th><th>Time (UTC)</th><th>Changes</th></tr></thead>
+  <tbody>
+  {% for s in snapshots %}
+  <tr><td>{{ s.snapshot_id }}</td><td><time>{{ s.snapshot_time.strftime('%Y-%m-%d %H:%M:%S') }}</time></td>
+      <td>{% for k, v in s.changes.items() %}{{ k|replace('_', ' ') }}: {{ v|join(', ') }}<br>{% endfor %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% elif not error %}
+<p class="muted">No snapshot has changed this table yet.</p>
+{% endif %}
+
+{% elif tab == 'permissions' %}
+<h2 class="visually-hidden">Permissions</h2>
+<p class="muted">Roles whose grants reach this table{% if catalog != 'lake' %}: a source is read whole{% endif %}.
+{% if 'users.manage' in me.perms %}Change them on the <a href="/roles">Roles</a> page.{% else %}To get one, ask whoever manages users.{% endif %}</p>
+{% if grants %}
+<table>
+  <tr><th>Role</th><th>Can</th><th>Through a grant on</th></tr>
+  {% for g in grants %}<tr><td><code>{{ g.role }}</code></td><td>{{ 'read and write' if g.privilege == 'write' else 'read' }}</td>
+    <td>{% if catalog != 'lake' %}the source {{ catalog }}{% elif g.table_name %}this table{% else %}the schema {{ schema }}{% endif %}</td></tr>{% endfor %}
+</table>
+{% else %}
+<p class="muted">No role grants this table yet; only platform admins can read it.</p>
+{% endif %}
+
+{% else %}
+<h2 class="visually-hidden">Lineage</h2>
+{% if lineage %}
+<p class="muted">From the manifest of <a href="/runs/{{ lineage.run }}">run #{{ lineage.run }}</a> of {{ lineage.project }}, where it is <code>{{ lineage.node }}</code>.</p>
+<div class="home-panels">
+{% for title, nodes, empty in [('Built from', lineage.upstream, 'Nothing: it is a seed or a source.'), ('Used by', lineage.downstream, 'Nothing in this project reads it.')] %}
+<section><h3>{{ title }}</h3>
+{% if nodes %}<ul class="list">{% for n in nodes %}<li><span>{% if n.href %}<a href="{{ n.href }}">{{ n.name }}</a>{% else %}{{ n.name }}{% endif %}</span><span class="muted">{{ n.kind }}</span></li>{% endfor %}</ul>
+{% else %}<p class="muted">{{ empty }}</p>{% endif %}</section>
+{% endfor %}
+</div>
+{% elif lineage_error %}
+<p class="muted">The lineage couldn't be read from the manifest of {{ lineage_error }}</p>
+{% else %}
+<p class="muted">No dbt run you can see built this table, so its lineage isn't known. Tables written by SQL clients have none.</p>
+{% endif %}
+{% endif %}
+</div>
+</div>
+{% endblock %}
+{% block scripts %}{% include "tables.html" %}{% endblock %}

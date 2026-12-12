@@ -1,6 +1,6 @@
 # Contributing to Limnos
 
-Thanks for taking a look. Limnos is young: nothing is released yet and the design still moves, so the most useful contributions right now are bug reports from trying the development stack, and small, focused pull requests.
+Thanks for taking a look. Limnos is young: 0.1.0 is its first release and the design still moves, so the most useful contributions right now are bug reports from trying the development stack, and small, focused pull requests.
 
 By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). To report a security problem, don't open an issue: see [SECURITY.md](SECURITY.md).
 
@@ -95,7 +95,7 @@ Run the checks that cover what you changed. The `make` targets run in containers
 | `make kind-netpol-test` | The chart's network policies (after `kind-smoke`) | kind cluster | no |
 | `make kind-distributed-test`, `kind-upgrade-test`, `kind-shadow-test`, `kind-autoscale-test`, `kind-pgbouncer-test`, `kind-external-test`, `kind-exit-test` | Distributed dbt, a rolling upgrade under load, restore to a shadow copy, autoscaling, PgBouncer, an external PostgreSQL and bucket, and a timed install, all on kind | kind, helm, kubectl | no |
 
-The kind targets create a cluster named `limnos-dev` with its own kubeconfig in `~/.kube/`, so your current `kubectl` context is left alone. Delete it with `make kind-down`. Set `KIND_CLUSTER` and `KIND_TAG` to keep two checkouts apart. The README describes each suite in more detail.
+The kind targets create a cluster named `limnos-dev` with its own kubeconfig in `~/.kube/`, so your current `kubectl` context is left alone. Delete it with `make kind-down`. Set `KIND_CLUSTER` and `KIND_TAG` to keep two checkouts apart. [docs/testing.md](docs/testing.md) describes each suite in more detail.
 
 If you change the Helm chart or anything the Kubernetes deployment depends on, run `make kind-smoke` before asking for review, and say in the pull request which other kind tests you ran.
 

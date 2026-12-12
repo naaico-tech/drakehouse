@@ -8,73 +8,31 @@
   {%- endif -%}
 {%- endmacro %}
 {% block main %}
-<h1>Connectors</h1>
-<p class="muted">A connector names a database or bucket outside the lake. Each will be mounted as a catalog of the
-same name: a <strong>source</strong> read-only, a <strong>destination</strong> writable by service accounts only.
-Nothing mounts them yet; that comes in a later release.</p>
+{% import "macros.html" as ui %}
+{{ ui.head('Connectors', '/connectors/new', 'Add connector') }}
+<p class="muted">A connector names a database or bucket outside the lake. A PostgreSQL <strong>source</strong> is
+mounted read-only on every worker as a catalog of the same name, so a role you let read it (on the
+<a href="/roles">Roles</a> page) can query it, join it with lake tables or copy it into the lake, through the coordinator. Use <strong>Tables</strong>
+to see what its login can read and pick what to mount; the workers pick up the tables picked, or added in PostgreSQL, within half a minute.
+They attach a connector only when they start, though: restart them after adding one, or changing where or as whom it connects. The
+<a href="/data">Data explorer</a> shows what they have mounted. Other types, and destinations, are kept here but not mounted yet.</p>
 {% if not key_set %}
-<p class="error">CONNECTOR_KEY isn't set on the control plane, so connectors can be saved only without passwords or keys.</p>
+<p class="error" role="alert">CONNECTOR_KEY isn't set on the control plane, so connectors can be saved only without passwords or keys.</p>
 {% endif %}
+{% if connectors %}
 <table>
-  <tr><th>Name</th><th>Type</th><th>Role</th><th>Where</th><th>Secret</th><th>State</th><th></th></tr>
+  <tr><th>Name</th><th>Type</th><th>Role</th><th>Where</th><th>Tables</th><th>Secret</th><th>State</th><th></th></tr>
   {% for c in connectors %}
   <tr><td><code>{{ c.name }}</code></td><td>{{ types[c.type].label if c.type in types else c.type }}</td><td>{{ c.role }}</td>
-      <td>{{ where(c) }}</td><td>{{ 'stored' if c.has_secret else 'none' }}</td>
+      <td>{{ where(c) }}</td>
+      <td>{% if c.type == 'postgres' and c.role == 'source' %}<a href="/connectors/{{ c.id }}/tables">{{ 'all' if c.tables is none else '%d picked' % c.tables|length }}</a>{% endif %}</td>
+      <td>{{ 'stored' if c.has_secret else 'none' }}</td>
       <td>{% if c.enabled %}<span class="badge success">enabled</span>{% else %}<span class="badge">disabled</span>{% endif %}</td>
       <td><a href="/connectors/{{ c.id }}">Edit</a>
           <form class="inline" method="post" action="/connectors/{{ c.id }}/delete"><button data-confirm="Delete the connector {{ c.name }}?">Delete</button></form></td></tr>
-  {% else %}
-  <tr><td colspan="7" class="muted">No connectors yet.</td></tr>
   {% endfor %}
 </table>
-
-<form method="post" action="{{ '/connectors/%d' % editing.id if editing else '/connectors' }}">
-  <fieldset>
-    {% if editing %}
-    <legend>Edit {{ editing.name }} ({{ types[editing.type].label }})</legend>
-    {% else %}
-    <legend>Add a connector</legend>
-    <label>Name <input type="text" name="name" required pattern="[a-z_][a-z0-9_]{0,62}" placeholder="shop_mysql"></label>
-    <label>Type <select name="type" id="ctype">{% for key, t in types.items() %}<option value="{{ key }}">{{ t.label }}</option>{% endfor %}</select></label>
-    {% endif %}
-    <label>Role <select name="role">
-      {% for r in ('source', 'destination') %}<option value="{{ r }}"{% if editing and editing.role == r %} selected{% endif %}>{{ r }}</option>{% endfor %}
-    </select></label>
-    {% if editing %}
-    <label>State <select name="enabled">
-      <option value="true"{% if editing.enabled %} selected{% endif %}>enabled</option>
-      <option value="false"{% if not editing.enabled %} selected{% endif %}>disabled</option>
-    </select></label>
-    {% endif %}
-    {% for key, t in types.items() if not editing or editing.type == key %}
-    <fieldset data-type="{{ key }}">
-      <legend>{{ t.label }}</legend>
-      {% for name, o in t.options.items() %}
-      <label>{{ o.label }} <input type="text" name="{{ key }}.{{ name }}"
-             value="{{ editing.options.get(name, '') if editing else o.default }}"{% if o.required and not o.default %} data-required{% endif %}></label>
-      {% endfor %}
-      {% for name, label in t.secrets.items() %}
-      <label>{{ label }} <input type="password" name="{{ key }}.{{ name }}" autocomplete="new-password"
-             {% if editing %}placeholder="unchanged"{% endif %}></label>
-      {% endfor %}
-    </fieldset>
-    {% endfor %}
-    <p class="muted">Give a source a login that can only read. Give a destination a login that can write only its own
-    database or schema: a mount shows every schema its login can see. {% if editing %}Secret fields left empty keep their
-    stored value.{% endif %} Secrets are encrypted and never shown again.</p>
-    <button>{{ 'Save' if editing else 'Add connector' }}</button>{% if editing %} <a href="/connectors">Cancel</a>{% endif %}
-  </fieldset>
-</form>
-{% endblock %}
-{% block scripts %}
-<script>
-  // Show only the chosen type's fields; without this script every type's fields show, and only the chosen one's are read.
-  const pick = document.getElementById('ctype');
-  const show = () => document.querySelectorAll('fieldset[data-type]').forEach(f => {
-    const on = f.dataset.type === pick.value;
-    f.hidden = !on;
-    f.querySelectorAll('[data-required]').forEach(i => i.required = on);
-  });
-  if (pick) { pick.addEventListener('change', show); show(); }
-</script>
+{% else %}
+<p class="muted">No connectors yet. <a href="/connectors/new">Add one</a> to query a PostgreSQL database through the coordinator.</p>
+{% endif %}
 {% endblock %}

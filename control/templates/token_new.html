@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Create a token{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/tokens">Tokens</a> <span aria-hidden="true">›</span> <span aria-current="page">Create a token</span></nav>
+<h1>Create a token</h1>
+<p class="muted">One token for each SQL client, so each can be revoked on its own. It is shown once, when it is made.</p>
+<form method="post" action="/tokens">
+  <fieldset>
+    <legend>Token</legend>
+    <label>Name <input type="text" name="name" required maxlength="100" placeholder="laptop"></label>
+    <label>Expires after <select name="expires_minutes">
+      <option value="">never</option><option value="1440">1 day</option><option value="10080">7 days</option>
+      <option value="43200">30 days</option><option value="129600" selected>90 days</option><option value="527040">366 days</option></select></label>
+    <button>Create token</button>
+  </fieldset>
+</form>
+{% endblock %}

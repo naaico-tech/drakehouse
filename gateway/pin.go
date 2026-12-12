@@ -125,10 +125,11 @@ func (ps *pins) get(k pinKey) *pin {
 // begin opens a pin for k: a slot whose server is chosen now, holding a Quack session in which fn
 // runs the client's BEGIN.
 func (s *server) begin(ctx context.Context, k pinKey, fn func(*sql.Conn) error) error {
-	sl, conn, err := s.connect(ctx, "SELECT 1", true) // fails over to another server: nothing has run yet
+	sl, conn, err := s.connect(ctx, "SELECT 1", usePin, nil) // fails over to another server: nothing has run yet
 	if err != nil {
 		return err
 	}
+	tainted.Store(sl.db, true) // see clean
 	pn := &pin{key: k, sl: sl, conn: conn, since: time.Now()}
 	pinnedConns.Store(conn, pn)
 	onSlot(ctx, sl)

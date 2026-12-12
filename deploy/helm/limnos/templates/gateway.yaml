@@ -30,7 +30,7 @@ data:
 {{- with $ }}
 {{- $replicas := $pool.gatewayReplicas | default .Values.gateway.replicas }}
 {{- $uris := list }}
-{{- range $i := until (int $pool.replicas) }}
+{{- range $i := until (int $pool.max) }}
 {{- $uris = append $uris (printf "quack:%s-%d.%s:9494" $pool.quack $i (include "limnos.quackDomain" $)) }}
 {{- end }}
 ---
@@ -126,6 +126,15 @@ spec:
               value: /tls/ca.crt
             - name: MAX_CONCURRENT_QUERIES
               value: {{ .Values.gateway.maxConcurrentQueries | quote }}
+            - name: RESULT_CACHE_MB
+              value: {{ .Values.gateway.resultCacheMB | quote }}
+            {{- with .Values.gateway.redisSecret }}
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: url
+            {{- end }}
           ports:
             - name: flight
               containerPort: 31337

@@ -1,7 +1,7 @@
 # Quack server: stock DuckDB 2.0 with the lake attached and the configuration locked.
 FROM python:3.12.16-slim
 
-RUN pip install --no-cache-dir duckdb==2.0.1 \
+RUN pip install --no-cache-dir duckdb==2.0.1 cryptography==51.0.1 \
  && useradd --create-home --uid 10001 quack
 
 USER quack

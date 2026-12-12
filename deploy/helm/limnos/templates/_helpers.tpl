@@ -180,7 +180,19 @@ quack/gateway: the names of its StatefulSets. Parse with fromYamlArray. */}}
 {{- end -}}
 {{- $pools = append $pools (merge (dict "quack" (printf "%s-quack-%s" $full .name) "gateway" (printf "%s-gateway-%s" $full .name)) .) -}}
 {{- end -}}
-{{- toYaml $pools -}}
+{{- /* max: the most Quack servers a pool runs, and so attaches (see quack-autoscale.yaml) */ -}}
+{{- $out := list -}}
+{{- range $pools -}}
+{{- $max := .replicas -}}
+{{- if $.Values.quack.autoscaling.enabled -}}
+{{- $max = .maxReplicas | default $.Values.quack.autoscaling.maxReplicas -}}
+{{- if lt (int $max) (int .replicas) -}}
+{{- fail (printf "quack: pool %s has maxReplicas %v under its replicas %v" .name $max .replicas) -}}
+{{- end -}}
+{{- end -}}
+{{- $out = append $out (merge (dict "max" $max) .) -}}
+{{- end -}}
+{{- toYaml $out -}}
 {{- end -}}
 
 {{/* A NetworkPolicy peer: the release's pods of one component; call with (list $ "component"). */}}
@@ -256,4 +268,47 @@ spec:
 {{- range index (index . 0).Values.networkPolicy.extraFrom (index . 1) | default list }}
         - {{ toYaml . | nindent 10 | trim }}
 {{- end }}
+{{- end -}}
+
+{{/* Bytes in a Kubernetes quantity (10Gi, 500M, 1e9, 1073741824) or a DuckDB size (768MiB, 2GB), as digits. */}}
+{{- define "limnos.bytes" -}}
+{{- if or (kindIs "float64" .) (kindIs "int" .) (kindIs "int64" .) -}}
+{{- printf "%.0f" (float64 .) -}}
+{{- else -}}
+{{- $s := toString . -}}
+{{- $n := $s -}}
+{{- $f := 1 -}}
+{{- $len := 0 -}}
+{{- $units := dict "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 -}}
+{{- $units = merge $units (dict "B" 1 "KB" 1000 "MB" 1000000 "GB" 1000000000 "TB" 1000000000000 "KiB" 1024 "MiB" 1048576 "GiB" 1073741824 "TiB" 1099511627776) -}}
+{{- range $u, $m := $units -}}
+{{- if and (hasSuffix $u $s) (gt (len $u) $len) -}}{{- $n = trimSuffix $u $s -}}{{- $f = $m -}}{{- $len = len $u -}}{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$" $n) -}}
+{{- fail (printf "%q is not a quantity of bytes such as 10Gi" $s) -}}
+{{- end -}}
+{{- printf "%.0f" (mulf (float64 $n) $f | floor) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* DuckDB memory_limit for a container memory limit: 75% of it, as server.py derives it. */}}
+{{- define "limnos.memoryLimit" -}}
+{{- printf "%dMiB" (div (mul (include "limnos.bytes" . | int64) 3) 4194304) -}}
+{{- end -}}
+
+{{/* Whole CPUs in a Kubernetes CPU quantity such as 250m, 1500m, 2, 1.5 or "1e1", rounded down, at least 1. */}}
+{{- define "limnos.cpuThreads" -}}
+{{- if or (kindIs "float64" .) (kindIs "int" .) (kindIs "int64" .) -}}
+{{- max 1 (float64 . | floor | int64) -}}
+{{- else -}}
+{{- $c := toString . -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?m?$" $c) -}}
+{{- fail (printf "%q is not a CPU quantity such as 2 or 500m" $c) -}}
+{{- end -}}
+{{- if hasSuffix "m" $c -}}
+{{- max 1 (div (trimSuffix "m" $c | float64 | floor | int64) 1000) -}}
+{{- else -}}
+{{- max 1 (float64 $c | floor | int64) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}

@@ -1,40 +1,45 @@
 {% extends "base.html" %}
-{% block title %}Workers{% endblock %}
-{% block head %}
-{% endblock %}
+{% block title %}Compute{% endblock %}
 {% macro lasted(s) %}{% if s >= 3600 %}{{ s // 3600 }}h {% endif %}{% if s >= 60 %}{{ s % 3600 // 60 }}m {% endif %}{{ s % 60 }}s{% endmacro %}
 {% macro mib(bytes) %}{{ '%.0f' % (bytes / 1048576) }} MiB{% endmacro %}
 {% block main %}
+{% import "macros.html" as ui %}
 {% set up = gateways | selectattr('up') | list %}
-<h1>Workers</h1>
+{% set tab = request.query_params.get('tab') if request.query_params.get('tab') in ('coordinators', 'runners', 'queries') else 'workers' %}
+{% set keep = '' if refresh else '&refresh=0' %}
+<h1>Compute</h1>
 <p class="muted">What runs SQL and dbt, as each last reported it.
-{% if refresh %}The figures update every {{ refresh }} seconds. <a href="/workers?refresh=0">Pause</a>
-{% else %}Reloading is paused. <a href="/workers">Resume</a>{% endif %}</p>
+{% if refresh %}The figures update every {{ refresh }} seconds. <a href="/workers?tab={{ tab }}&amp;refresh=0">Pause</a>
+{% else %}Reloading is paused. <a href="/workers?tab={{ tab }}">Resume</a>{% endif %}</p>
 <ul class="tiles">
-  <li><strong>{{ up | sum(attribute='running') }}</strong> statements running</li>
-  <li><strong>{{ up | sum(attribute='queued') }}</strong> statements queued</li>
+  <li><strong>{{ quack_servers | selectattr('up') | list | length }} / {{ quack_servers | length }}</strong> workers up</li>
   <li><strong>{{ up | sum(attribute='running') }} / {{ up | sum(attribute='slots') }}</strong> query slots in use</li>
-  <li><strong>{{ quack_servers | selectattr('up') | list | length }} / {{ quack_servers | length }}</strong> Quack servers up</li>
-  <li><strong>{{ up | length }} / {{ gateways | length }}</strong> gateways up</li>
-  <li><strong>{{ runs.running }}</strong> dbt runs running</li>
-  <li><strong>{{ runs.queued }}</strong> dbt runs queued</li>
-  <li><strong>{{ dbt_workers | selectattr('up') | list | length }} / {{ dbt_workers | length }}</strong> dbt workers up</li>
+  <li{% if up | sum(attribute='queued') %} data-alert{% endif %}><strong>{{ up | sum(attribute='queued') }}</strong> queries waiting for a slot</li>
+  <li><strong>{{ up | length }} / {{ gateways | length }}</strong> coordinators up</li>
+  <li><strong>{{ runs.running }} · {{ runs.queued }}</strong> dbt runs running · queued</li>
+  <li><strong>{{ dbt_workers | selectattr('up') | list | length }} / {{ dbt_workers | length }}</strong> dbt runners up</li>
 </ul>
+{{ ui.tabs([('workers', '/workers?tab=workers' ~ keep, 'Workers ' ~ quack_servers | length),
+            ('coordinators', '/workers?tab=coordinators' ~ keep, 'Coordinators ' ~ gateways | length),
+            ('runners', '/workers?tab=runners' ~ keep, 'dbt runners ' ~ dbt_workers | length),
+            ('queries', '/workers?tab=queries' ~ keep, 'Running queries ' ~ queries | length)], tab) }}
 
-<h2>Quack servers</h2>
-<p class="muted">The workers: each runs the statements the gateways send it. Every gateway attaches all of its pool's
-servers and sends each statement to the one with the most free slots. Figures come from a gateway that reaches the
-server, every two seconds while that gateway has a free slot on it. Memory is the server's total, not per statement.</p>
+{% if tab == 'workers' %}
+<h2 class="visually-hidden">Workers</h2>
+<details class="how"><summary>How workers are used</summary>
+<p class="muted">Each worker is a Quack server: a DuckDB server that runs the queries the coordinators send it. Every coordinator
+attaches all of its pool's workers and sends each query to the one with the most free slots. Figures come from a coordinator that
+reaches the worker, every two seconds while that coordinator has a free slot on it. Memory is the worker's total, not per query.</p></details>
 {% if quack_servers %}
 <div class="scroll"><table>
-  <tr><th>Quack server</th><th>Status</th><th>Statements running</th><th>Slots in use</th><th>Memory in use</th>
-      <th>Spilled to disk</th><th>Threads</th><th>DuckDB</th><th>Gateways</th></tr>
+  <tr><th>Worker</th><th>Status</th><th>Queries running</th><th>Slots in use</th><th>Memory in use</th>
+      <th>Spilled to disk</th><th>Threads</th><th>DuckDB</th><th>Coordinators</th></tr>
   {% for s in quack_servers %}
   {% set k = s.figures %}
-  <tr><td><code>{{ s.quack }}</code></td>
+  <tr><td><code>{{ s.quack }}</code> <span class="muted">Quack server</span></td>
       <td>{% if s.up %}<span class="badge success">up</span>
           {% elif s.gateways %}<span class="badge failed">out of rotation</span>{% if k.error %} <span class="muted">{{ k.error }}</span>{% endif %}
-          {% else %}<span class="badge warn">unknown</span> <span class="muted">no gateway that attaches it is reporting</span>{% endif %}</td>
+          {% else %}<span class="badge warn">unknown</span> <span class="muted">no coordinator that attaches it is reporting</span>{% endif %}</td>
       <td>{{ s.running }}</td><td>{% if s.up %}{{ s.running }} / {{ s.slots }}{% endif %}</td>
       <td>{% if k.version %}{{ mib(k.memory_bytes) }} of {{ k.memory_limit }}{% endif %}</td>
       <td>{% if k.version %}{{ mib(k.spill_bytes) }}{% endif %}</td><td>{{ k.threads or '' }}</td><td>{{ k.version or '' }}</td>
@@ -42,18 +47,20 @@ server, every two seconds while that gateway has a free slot on it. Memory is th
   {% endfor %}
 </table></div>
 {% else %}
-<p class="muted">No gateway has reported in the last ten minutes, so no Quack server is known. Check that the gateways are running.</p>
+<p class="muted">No coordinator has reported in the last ten minutes, so no worker is known. Check that the coordinators are running.</p>
 {% endif %}
 
-<h2>Gateways</h2>
-<p class="muted">The coordinators: each checks statements and sends them to its Quack servers, a few at a time on each.
-A statement waits in the gateway's queue until a slot is free on a server in rotation. A gateway reports every two
-seconds and stays listed for ten minutes after its last report.</p>
+{% elif tab == 'coordinators' %}
+<h2 class="visually-hidden">Coordinators</h2>
+<details class="how"><summary>How coordinators work</summary>
+<p class="muted">Each coordinator is a gateway: it checks queries against grants and sends them to its workers, a few at a time on each.
+A query waits in the coordinator's queue until a slot is free on a worker in rotation. A coordinator reports every two
+seconds and stays listed for ten minutes after its last report.</p></details>
 {% if gateways %}
 <div class="scroll"><table>
-  <tr><th>Gateway</th><th>Quack servers</th><th>Status</th><th>Slots in use</th><th>Queued</th><th>Statements since start</th><th>Up since (UTC)</th></tr>
+  <tr><th>Coordinator</th><th>Workers</th><th>Status</th><th>Slots in use</th><th>Queued</th><th>Queries since start</th><th>Up since (UTC)</th></tr>
   {% for g in gateways %}
-  <tr><td>{{ g.gateway }}</td>
+  <tr><td>{{ g.gateway }} <span class="muted">gateway</span></td>
       <td>{% for srv in g.servers %}<code>{{ srv.uri }}</code>{% if not srv.up %} <span class="badge failed">out of rotation</span>{% endif %}{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
       <td>{% if g.up %}<span class="badge success">up</span>{% else %}<span class="badge failed">not reporting</span> <span class="muted">since <time>{{ g.seen_at.strftime('%H:%M:%S') }}</time></span>{% endif %}</td>
       <td>{{ g.running }} / {{ g.slots }}</td><td>{{ g.queued }}</td>
@@ -62,46 +69,49 @@ seconds and stays listed for ten minutes after its last report.</p>
   {% endfor %}
 </table></div>
 {% else %}
-<p class="muted">No gateway has reported in the last ten minutes. Check that the gateways are running and can reach the catalog database.</p>
+<p class="muted">No coordinator has reported in the last ten minutes. Check that the coordinators are running and can reach the catalog database.</p>
 {% endif %}
 
-<h2>Running statements</h2>
-<p class="muted">{% if everyone %}Everyone's statements{% else %}Your statements{% endif %} now, each with the Quack server running it, oldest first.
-One that takes under two seconds may never show here; finished ones are in the <a href="/queries">Queries</a> history.
-Killing one cancels it on its Quack server within a couple of seconds, and its client gets an error naming you.</p>
-{% if queries %}
-<div class="scroll"><table>
-  <tr><th>Started (UTC)</th><th>For</th><th>User</th><th>Quack server</th><th>Gateway</th><th>State</th><th>Rows sent</th><th>SQL</th><th></th></tr>
-  {% for q in queries %}
-  <tr><td><time>{{ q.started_at[11:19] }}</time></td><td>{{ lasted(q.seconds) }}</td><td>{{ q.username }}</td>
-      <td>{% if q.quack %}<code>{{ q.quack }}</code>{% else %}<span class="muted">waiting for a slot</span>{% endif %}</td><td>{{ q.gateway }}</td>
-      <td><span class="badge {{ q.state }}">{{ q.state }}</span></td><td>{{ q.rows }}</td><td><code>{{ q.sql | truncate(300) }}</code></td>
-      <td><form class="inline" method="post" action="/workers/kill">
-        <input type="hidden" name="gateway" value="{{ q.gateway }}"><input type="hidden" name="query" value="{{ q.id }}">
-        <button aria-label="Kill the statement {{ q.username }} started at {{ q.started_at[11:19] }}"
-                data-confirm="Kill the statement {{ q.username }} started at {{ q.started_at[11:19] }}? Its client gets an error.">Kill</button></form></td></tr>
-  {% endfor %}
-</table></div>
-{% else %}
-<p class="muted">Nothing is running. Statements show here while they run, from the <a href="/queries">Queries</a> page or any SQL client.</p>
-{% endif %}
-
-<h2>dbt workers</h2>
-<p class="muted">Workers that reported in the last ten minutes. Each takes one <a href="/runs">run</a> at a time.</p>
+{% elif tab == 'runners' %}
+<h2 class="visually-hidden">dbt runners</h2>
+<p class="muted">dbt runners that reported in the last ten minutes. Each takes one <a href="/runs">run</a> at a time.</p>
 {% if dbt_workers %}
 <div class="scroll"><table>
-  <tr><th>Worker</th><th>Status</th><th>Running</th><th>Runs in the last day</th><th>DuckDB</th><th>dbt-core</th><th>Started (UTC)</th></tr>
+  <tr><th>dbt runner</th><th>Status</th><th>Running</th><th>Runs in the last day</th><th>DuckDB</th><th>dbt-core</th><th>Started (UTC)</th></tr>
   {% for w in dbt_workers %}
   <tr><td>{{ w.worker }}</td>
       <td>{% if w.up %}<span class="badge success">up</span>{% elif w.seen_at %}<span class="badge failed">not reporting</span> <span class="muted">since <time>{{ w.seen_at.strftime('%H:%M:%S') }}</time></span>
-          {% else %}<span class="badge warn">unknown</span> <span class="muted">an older worker that doesn't report</span>{% endif %}</td>
+          {% else %}<span class="badge warn">unknown</span> <span class="muted">an older runner that doesn't report</span>{% endif %}</td>
       <td>{% if w.run_id %}{{ w.project }} <a href="/runs/{{ w.run_id }}">#{{ w.run_id }}</a> for {{ lasted(w.run_seconds) }}{% else %}<span class="muted">idle</span>{% endif %}</td>
       <td>{{ w.runs_day }}{% if w.failed_day %}, {{ w.failed_day }} failed{% endif %}</td>
       <td>{{ w.versions['duckdb'] }}</td><td>{{ w.versions['dbt-core'] }}</td><td><time>{{ w.started_at.strftime('%Y-%m-%d %H:%M') }}</time></td></tr>
   {% endfor %}
 </table></div>
 {% else %}
-<p class="muted">No dbt worker has reported in the last ten minutes. Runs stay queued until one starts.</p>
+<p class="muted">No dbt runner has reported in the last ten minutes. Runs stay queued until one starts.</p>
+{% endif %}
+
+{% else %}
+<h2 class="visually-hidden">Running queries</h2>
+<p class="muted">{% if everyone %}Everyone's queries{% else %}Your queries{% endif %} now, each with the worker running it, oldest first.
+One that takes under two seconds may never show here; finished ones are in the <a href="/queries">Queries</a> history.
+Killing one cancels it on its worker within a couple of seconds, and its client gets an error naming you.</p>
+{% if queries %}
+<div class="scroll"><table>
+  <tr><th>Started (UTC)</th><th>For</th><th>User</th><th>Worker</th><th>Coordinator</th><th>State</th><th>Rows sent</th><th>SQL</th><th></th></tr>
+  {% for q in queries %}
+  <tr><td><time>{{ q.started_at[11:19] }}</time></td><td>{{ lasted(q.seconds) }}</td><td>{{ q.username }}</td>
+      <td>{% if q.quack %}<code>{{ q.quack }}</code>{% else %}<span class="muted">waiting for a slot</span>{% endif %}</td><td>{{ q.gateway }}</td>
+      <td><span class="badge {{ q.state }}">{{ q.state }}</span></td><td>{{ q.rows }}</td><td><code>{{ q.sql | truncate(300) }}</code></td>
+      <td><form class="inline" method="post" action="/workers/kill">
+        <input type="hidden" name="gateway" value="{{ q.gateway }}"><input type="hidden" name="query" value="{{ q.id }}">
+        <button aria-label="Kill the query {{ q.username }} started at {{ q.started_at[11:19] }}"
+                data-confirm="Kill the query {{ q.username }} started at {{ q.started_at[11:19] }}? Its client gets an error.">Kill</button></form></td></tr>
+  {% endfor %}
+</table></div>
+{% else %}
+<p class="muted">Nothing is running. Queries show here while they run, from the <a href="/queries">Queries</a> page or any SQL client.</p>
+{% endif %}
 {% endif %}
 {% endblock %}
 {% block scripts %}{% if refresh %}<script>

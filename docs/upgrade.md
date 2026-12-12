@@ -28,10 +28,11 @@ kubectl create namespace limnos-shadow
 
 ```bash
 helm install limnos ./limnos-<new>.tgz -n limnos-shadow -f shadow-values.yaml \
-  --set quack.replicas=0,gateway.replicas=0,worker.autoscaling.enabled=false,worker.replicas=0,control.replicas=0 --wait
+  --set quack.replicas=0,gateway.replicas=0,worker.autoscaling.enabled=false,worker.replicas=0,control.replicas=0 \
+  --set control.lakeMaintenanceHours=0 --wait
 ```
 
-`shadow-values.yaml` is your production values with one change: `postgresql` points at an empty database of its own. Use a scratch database on your PostgreSQL server, or `postgresql.enabled: true` for a bundled one. Keep `s3` and its keys, so the shadow finds the backup and the lake files.
+`shadow-values.yaml` is your production values with one change: `postgresql` points at an empty database of its own. `control.lakeMaintenanceHours=0` keeps the shadow's control plane from running DuckLake maintenance (see below). Use a scratch database on your PostgreSQL server, or `postgresql.enabled: true` for a bundled one. Keep `s3` and its keys, so the shadow finds the backup and the lake files.
 
 ```bash
 kubectl -n limnos-shadow create job --from=cronjob/limnos-restore restore-copy && kubectl -n limnos-shadow wait --for=condition=complete job/restore-copy --timeout 10m
@@ -47,7 +48,7 @@ Then check it the way you use Limnos. Run your usual queries through its edge (`
 Mind what the shadow shares with production:
 
 - **It writes to the production bucket.** Tables it creates or changes add files under `data/`, which production's catalog never references. They are harmless, and DuckLake's orphan-file cleanup in production removes them.
-- **Never run DuckLake maintenance in the shadow** (`ducklake_expire_snapshots`, `ducklake_cleanup_old_files`, compaction). Its catalog would delete files that production still reads. If your bucket supports it, give the shadow keys that can't delete.
+- **Never run DuckLake maintenance in the shadow** (`ducklake_expire_snapshots`, `ducklake_cleanup_old_files`, compaction). Its catalog would delete files that production still reads. The control plane runs it on its own after dbt runs unless `control.lakeMaintenanceHours` is `0`, as in the install above. If your bucket supports it, give the shadow keys that can't delete.
 - Its backup CronJob also writes to the production bucket, so delete the shadow when you are done:
 
 ```bash
@@ -66,11 +67,11 @@ Every component rolls without stopping the service. `make kind-upgrade-test` tes
 
 - **dbt workers.** All new workers start first and take queued runs right away. Each old one stops claiming, finishes its current run and exits. The upgrade takes about as long as the longest run in progress, and no run fails. A project runs one run at a time, so its queued runs wait for its run on an old worker. How long an old worker may take is `worker.terminationGracePeriodSeconds`, 15 minutes by default. Set it above your longest dbt run: a run still going 10 seconds before it ends is cancelled and marked failed, with a log line saying so. Old workers from a chart that still has their pre-stop drain hook (`worker-drain.py`) hold queued runs back until they have finished, as before.
 - **Gateways** are replaced one at a time, and the edge stops sending calls to a gateway that is going away. A query running on a stopping gateway still finishes.
-- **Quack servers** are replaced one at a time. With one server per pool, as by default, queries fail for the half-minute the server takes to restart. Its gateways reconnect once it is back. Run two or more (`quack.replicas`) to keep serving.
+- **Quack servers** are replaced one at a time. Each finishes the statements it runs before it stops, for up to `quack.terminationGracePeriodSeconds`, while the gateways send new ones to the pool's other servers. With one server per pool, as by default, there is no other server: new queries fail for the half-minute it takes to restart, and its gateways reconnect once it is back. Run two or more (`quack.replicas`) to keep serving.
 - **The control plane and the edge** are Deployments with one replica by default, so the admin panel is briefly unavailable. Raise `control.replicas` and `edge.replicas` to avoid that.
 - **PostgreSQL** (bundled) is only restarted when its own settings change. A chart version change alone doesn't touch it.
 
-If the upgrade goes wrong, roll back with `helm rollback limnos -n limnos`. If the new version had already migrated the catalog, also restore the step 1 backup with the restore CronJob, as described in the README's backup section.
+If the upgrade goes wrong, roll back with `helm rollback limnos -n limnos`. If the new version had already migrated the catalog, also restore the step 1 backup with the restore CronJob, as described in [Operations](operations.md#on-kubernetes).
 
 ### From chart 0.1.0
 

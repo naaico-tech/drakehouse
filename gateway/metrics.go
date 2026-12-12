@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,45 @@ import (
 // Upper bounds, in seconds, of the queue-wait histogram's buckets.
 var waitBuckets = []float64{0.005, 0.05, 0.25, 1, 5, 15, 30}
 
+// Upper bounds, in seconds, of the stage histogram's buckets: round trips take milliseconds, scans minutes.
+var stageBuckets = []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 120}
+
+// Stages of a statement, timed separately to show where its time goes:
+//   - session: CONNECT plus the first statement on a Quack server, once a slot is free
+//   - check: planning the statement on the Quack server to check it against grants
+//   - first_result: from the call's start until the result schema is ready to stream
+//   - statement: from the call's start until it finished, for statements that ran
+var stages = []string{"session", "check", "first_result", "statement"}
+
+// hist is a histogram's counts per bucket, then +Inf (not cumulative), and the sum of its values.
+type hist struct {
+	counts []uint64
+	sum    float64
+}
+
+func newHist(bounds []float64) *hist { return &hist{counts: make([]uint64, len(bounds)+1)} }
+
+// observe adds s; caller holds the metrics mutex.
+func (h *hist) observe(bounds []float64, s float64) {
+	h.counts[sort.SearchFloat64s(bounds, s)]++ // the first bucket with s <= its bound
+	h.sum += s
+}
+
+// write prints h as Prometheus histogram lines; labels is "" or `key="value",`.
+func (h *hist) write(w io.Writer, name, labels string, bounds []float64) {
+	var n uint64
+	for i, le := range bounds {
+		n += h.counts[i]
+		fmt.Fprintf(w, "%s_bucket{%sle=\"%g\"} %d\n", name, labels, le, n)
+	}
+	n += h.counts[len(bounds)]
+	fmt.Fprintf(w, "%s_bucket{%sle=\"+Inf\"} %d\n", name, labels, n)
+	if labels = strings.TrimSuffix(labels, ","); labels != "" {
+		labels = "{" + labels + "}"
+	}
+	fmt.Fprintf(w, "%s_sum%s %g\n%s_count%s %d\n", name, labels, h.sum, name, labels, n)
+}
+
 // Refusal reasons, by the status code the gateway refuses a call with.
 var refusalReasons = map[codes.Code]string{
 	codes.ResourceExhausted: "busy",            // waited QUEUE_TIMEOUT for a query slot
@@ -34,20 +74,39 @@ type metrics struct {
 	mu      sync.Mutex
 	calls   map[[2]string]uint64 // {method, status code}
 	refused map[string]uint64
-	waits   []uint64 // per bucket of waitBuckets, then +Inf; not cumulative
-	waitSum float64
+	waits   *hist
+	stages  map[string]*hist
 	waiting int
+	cache   map[string]uint64 // result cache outcomes (see results.go)
 }
 
 func newMetrics() *metrics {
-	m := &metrics{calls: map[[2]string]uint64{}, refused: map[string]uint64{}, waits: make([]uint64, len(waitBuckets)+1)}
+	m := &metrics{calls: map[[2]string]uint64{}, refused: map[string]uint64{}, waits: newHist(waitBuckets), stages: map[string]*hist{},
+		cache: map[string]uint64{"hit": 0, "miss": 0, "stored": 0, "too_big": 0, "error": 0}}
 	for _, r := range refusalReasons {
 		m.refused[r] = 0 // listed from the start, so alerts on them see a zero rather than nothing
+	}
+	for _, s := range stages {
+		m.stages[s] = newHist(stageBuckets)
 	}
 	return m
 }
 
+// stage records how long one stage of a statement took (see stages).
+func (m *metrics) stage(name string, d time.Duration) {
+	m.mu.Lock()
+	m.stages[name].observe(stageBuckets, d.Seconds())
+	m.mu.Unlock()
+}
+
 var stats = newMetrics()
+
+// cached counts one result cache outcome: hit, miss, stored, too_big or error (Redis).
+func (m *metrics) cached(outcome string) {
+	m.mu.Lock()
+	m.cache[outcome]++
+	m.mu.Unlock()
+}
 
 func (m *metrics) call(method string, err error) {
 	code := status.Code(err)
@@ -67,11 +126,8 @@ func (m *metrics) queued(n int) {
 }
 
 func (m *metrics) waited(d time.Duration) {
-	s := d.Seconds()
-	i := sort.SearchFloat64s(waitBuckets, s) // the first bucket with s <= its bound
 	m.mu.Lock()
-	m.waits[i]++
-	m.waitSum += s
+	m.waits.observe(waitBuckets, d.Seconds())
 	m.mu.Unlock()
 }
 
@@ -116,16 +172,22 @@ func (m *metrics) write(w io.Writer, p *pool) {
 		fmt.Fprintf(w, "limnos_gateway_refusals_total{reason=%q} %d\n", r, m.refused[r])
 	}
 
+	fmt.Fprint(w, "# HELP limnos_gateway_result_cache_total Result cache outcomes for statements sent with x-limnos-cache.\n"+
+		"# TYPE limnos_gateway_result_cache_total counter\n")
+	for _, o := range []string{"error", "hit", "miss", "stored", "too_big"} {
+		fmt.Fprintf(w, "limnos_gateway_result_cache_total{outcome=%q} %d\n", o, m.cache[o])
+	}
+
 	fmt.Fprint(w, "# HELP limnos_gateway_queue_wait_seconds Time queries waited for a query slot, including those refused as busy.\n"+
 		"# TYPE limnos_gateway_queue_wait_seconds histogram\n")
-	var n uint64
-	for i, le := range waitBuckets {
-		n += m.waits[i]
-		fmt.Fprintf(w, "limnos_gateway_queue_wait_seconds_bucket{le=\"%g\"} %d\n", le, n)
+	m.waits.write(w, "limnos_gateway_queue_wait_seconds", "", waitBuckets)
+
+	fmt.Fprint(w, "# HELP limnos_gateway_stage_seconds Time spent in each stage of a statement: session (CONNECT and first round trip), "+
+		"check (planning for grants), first_result (call start to result schema), statement (call start to end, statements that ran).\n"+
+		"# TYPE limnos_gateway_stage_seconds histogram\n")
+	for _, s := range stages {
+		m.stages[s].write(w, "limnos_gateway_stage_seconds", fmt.Sprintf("stage=%q,", s), stageBuckets)
 	}
-	n += m.waits[len(waitBuckets)]
-	fmt.Fprintf(w, "limnos_gateway_queue_wait_seconds_bucket{le=\"+Inf\"} %d\n", n)
-	fmt.Fprintf(w, "limnos_gateway_queue_wait_seconds_sum %g\nlimnos_gateway_queue_wait_seconds_count %d\n", m.waitSum, n)
 
 	fmt.Fprintf(w, "# HELP limnos_gateway_queries_waiting Queries waiting for a query slot now.\n"+
 		"# TYPE limnos_gateway_queries_waiting gauge\nlimnos_gateway_queries_waiting %d\n", m.waiting)
@@ -151,6 +213,27 @@ func (m *metrics) write(w io.Writer, p *pool) {
 		"# TYPE limnos_gateway_models_total counter\n")
 	for _, srv := range p.status() {
 		fmt.Fprintf(w, "limnos_gateway_models_total{server=%q} %d\n", srv["uri"], srv["models"])
+	}
+	fmt.Fprint(w, "# HELP limnos_gateway_quack_running Statements running on each Quack server's slots now.\n"+
+		"# TYPE limnos_gateway_quack_running gauge\n")
+	for _, srv := range p.status() {
+		fmt.Fprintf(w, "limnos_gateway_quack_running{server=%q} %d\n", srv["uri"], srv["running"])
+	}
+	// From the last check (every liveEvery); a server that hasn't answered one yet has no figures.
+	for _, f := range []struct{ key, name, help string }{
+		{"memory_bytes", "limnos_gateway_quack_memory_bytes", "Memory DuckDB uses on each Quack server, at its last check."},
+		{"working_bytes", "limnos_gateway_quack_working_bytes", "Memory running statements use on each Quack server, without DuckDB's file and metadata caches, at its last check."},
+		{"spill_bytes", "limnos_gateway_quack_spill_bytes", "Temporary storage (spill) DuckDB uses on each Quack server, at its last check."},
+		{"threads", "limnos_gateway_quack_threads", "DuckDB threads setting of each Quack server, at its last check."},
+	} {
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", f.name, f.help, f.name)
+		for _, srv := range p.status() {
+			if fig, _ := srv["figures"].(map[string]any); fig != nil {
+				if v, ok := fig[f.key].(int64); ok {
+					fmt.Fprintf(w, "%s{server=%q} %d\n", f.name, srv["uri"], v)
+				}
+			}
+		}
 	}
 }
 

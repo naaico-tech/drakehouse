@@ -100,7 +100,14 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY}
       LAKE_BUCKET: ${LAKE_BUCKET}
       QUACK_TOKEN: ${QUACK_TOKEN:?run make init to create deploy/compose/.env}
+      CONNECTOR_KEY: ${CONNECTOR_KEY:-}  # to read the passwords of the connectors it mounts
+      # Without it a server takes 75% of mem_limit (QUACK_MEM_CAP). Kept at 256MB so the smoke test's sort spills.
       MEMORY_LIMIT: ${QUACK_MEMORY_LIMIT:-256MB}
+      HTTP_METADATA_CACHE: ${QUACK_METADATA_CACHES:-true}  # S3 metadata and Parquet footer caches
+      PARQUET_METADATA_CACHE: ${QUACK_METADATA_CACHES:-true}
+    mem_limit: ${QUACK_MEM_CAP:-1g}
+    # On stop it finishes running statements for up to QUACK_DRAIN_SECONDS (25 by default), then exits.
+    stop_grace_period: 30s
     volumes:
       - tls:/tls:ro
     networks:

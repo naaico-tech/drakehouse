@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Add a role{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/roles">Roles</a> <span aria-hidden="true">›</span> <span aria-current="page">Add a role</span></nav>
+<h1>Add a role</h1>
+<form method="post" action="/roles">
+  <fieldset>
+    <legend>Role</legend>
+    <label>Name <input type="text" name="name" required pattern="[a-z][a-z0-9_]{0,62}" placeholder="sales_reader"></label>
+    <label>Label <input type="text" name="label" required placeholder="Sales reader"></label><br>
+    {% for key, text in PERMISSIONS.items() if key != 'platform.admin' %}<label><input type="checkbox" name="permissions" value="{{ key }}"> {{ text }}</label>{% endfor %}<br>
+    <button>Add role</button> <span class="muted">Add data grants once it exists.</span>
+  </fieldset>
+</form>
+{% endblock %}

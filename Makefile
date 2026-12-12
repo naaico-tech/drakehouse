@@ -11,7 +11,7 @@ KIND_IMAGES = $(foreach i,quack gateway gateway-smoke worker worker-smoke contro
 # The throwaway cluster gets its own kubeconfig, so your current kubectl context is untouched.
 kind-images kind-smoke kind-netpol-test kind-distributed-test kind-upgrade-test kind-shadow-test kind-autoscale-test kind-pgbouncer-test kind-external-test kind-down: export KUBECONFIG = $(HOME)/.kube/kind-$(KIND_CLUSTER)
 
-.PHONY: init up smoke worker-smoke control-smoke dbt-gateway-smoke dbt-distributed-test ca backup restore logs down kind-images kind-smoke kind-netpol-test kind-distributed-test kind-upgrade-test \
+.PHONY: init up smoke drain-test worker-smoke control-smoke dbt-gateway-smoke dbt-distributed-test ca backup restore logs down kind-images kind-smoke kind-netpol-test kind-distributed-test kind-upgrade-test \
   kind-shadow-test kind-autoscale-test kind-pgbouncer-test kind-external-test kind-down exit-test kind-exit-test
 
 init: ## Write deploy/compose/.env with random secrets, keeping any values it already has
@@ -26,6 +26,9 @@ up: ## Build (or with IMAGES=published, pull) and start the stack, waiting until
 smoke: ## Run the Quack server and gateway smoke tests against the running stack
 	$(COMPOSE) exec quack python smoke_test.py
 	$(COMPOSE) run --rm --build gateway-smoke
+
+drain-test: ## Stop a Quack server while statements run on it: none may fail
+	COMPOSE="$(COMPOSE)" deploy/compose/drain-test.sh
 
 worker-smoke: ## Run the dbt worker smoke test with two workers
 	$(COMPOSE) up -d --wait --scale worker=2 worker

@@ -67,6 +67,10 @@ spec:
             {{- end }}
             - name: STATEMENT_LOG_DAYS
               value: {{ .Values.control.statementLogDays | quote }}
+            - name: LAKE_MAINTENANCE_HOURS
+              value: {{ .Values.control.lakeMaintenanceHours | quote }}
+            - name: LAKE_SNAPSHOT_DAYS
+              value: {{ .Values.control.snapshotDays | quote }}
             {{- with .Values.control.oidc }}
             {{- if .issuer }}
             - name: OIDC_ISSUER

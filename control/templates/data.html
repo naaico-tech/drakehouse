@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% import "macros.html" as ui %}
+{% block title %}{{ current or 'Data' }}{% endblock %}
+{% macro state(s) -%}
+  {%- if not s.enabled %}<span class="badge">disabled</span>
+  {%- elif s.type != 'postgres' %}<span class="badge">not mounted yet</span>
+  {%- elif s.mount and s.mount.state == 'mounted' %}<span class="badge success">mounted</span>
+  {%- elif s.mount %}<span class="badge failed">{{ s.mount.state }}</span>
+  {%- else %}<span class="badge">unknown</span>{% endif -%}
+{%- endmacro %}
+{% block main %}
+<div class="data-layout">
+{{ ui.tree(schemas, sources, manage, (current, None, None)) }}
+<div>
+{% if current %}<nav class="crumbs" aria-label="Breadcrumb"><a href="/data">Data</a> <span aria-hidden="true">›</span> <span aria-current="page">{{ current }}</span></nav>{% endif %}
+
+{% if not current %}
+<h1>Data</h1>
+<p class="muted">The lake's tables, and the databases outside it that can be queried through the coordinator as catalogs of
+their own names. Every table name is listed; you see the columns of those your roles let you read. To read another, ask
+whoever manages users for a role that grants it.</p>
+{% if lake_error %}<p class="error" role="alert">Could not read the lake through the coordinator: {{ lake_error }}</p>{% endif %}
+<ul class="tiles" aria-label="Lake">
+  <li><a href="/data/lake"><strong>{{ schemas | length }}</strong> lake schemas</a></li>
+  <li><a href="/data/lake"><strong>{{ tables | selectattr('kind', 'equalto', 'table') | list | length }}</strong> lake tables</a></li>
+  <li><strong>{{ tables | selectattr('readable') | list | length }}</strong> you can read</li>
+  <li><strong>{{ sources | length }}</strong> sources</li>
+</ul>
+{% endif %}
+
+{% if not current or current != 'lake' %}
+{% if error %}<p class="error" role="alert">Could not ask the workers what they have mounted: {{ error }}</p>{% endif %}
+{% endif %}
+
+{% if current == 'lake' %}
+<h1>lake</h1>
+<p class="muted">The DuckLake catalog: tables built by dbt projects or written by any SQL client with write access.</p>
+{% if lake_error %}<p class="error" role="alert">Could not read the lake through the coordinator: {{ lake_error }}</p>{% endif %}
+{% if tables %}
+<table data-table>
+  <thead><tr><th data-dh-filter>Schema</th><th>Name</th><th data-dh-filter>Kind</th><th>Estimated rows</th><th data-dh-filter>You can read</th></tr></thead>
+  <tbody>
+  {% for t in tables %}
+  <tr><td>{{ t.schema_name }}</td>
+      <td><a href="/data/lake/{{ t.schema_name | urlencode }}/{{ t.table_name | urlencode }}">{{ t.table_name }}</a></td>
+      <td>{{ t.kind }}</td><td class="num">{{ t.estimated_size if t.estimated_size is not none else '' }}</td>
+      <td>{{ 'yes' if t.readable else 'no' }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% elif not lake_error %}
+<p class="muted">The lake has no tables yet. A project run or any SQL client with write access creates them.</p>
+{% endif %}
+
+{% elif current %}
+{% set s = sources | selectattr('name', 'equalto', current) | first %}
+<div class="page-head"><h1><code>{{ s.name }}</code> {{ state(s) }}</h1>
+  {% if manage %}<a class="button" href="/connectors/{{ s.id }}">Edit</a>{% endif %}</div>
+<p>Source. Readable by {% for r in s.roles %}<code>{{ r }}</code>{{ ', ' if not loop.last }}{% else %}<span class="muted">no role yet</span>{% endfor %}.
+  {% if s.mount %}{{ s.mount.tables }} table{{ '' if s.mount.tables == 1 else 's' }}{% if s.picked %} picked{% endif %}
+    {%- if s.mount.mounted_at %}, last changed <time>{{ s.mount.mounted_at.strftime('%Y-%m-%d %H:%M') }}</time>{% endif %}
+    {%- if s.mount.checked_at %}, checked <time>{{ s.mount.checked_at.strftime('%H:%M:%S') }}</time>{% endif %}.{% endif %}</p>
+{% if s.mount and s.mount.error %}<p class="error" role="alert">{{ s.mount.error }}</p>{% endif %}
+{% if manage %}<p class="muted">Browsed {% if s.checked_at %}<time>{{ s.checked_at.strftime('%Y-%m-%d %H:%M') }}</time>{% if s.check_error %}: {{ s.check_error }}{% endif %}{% else %}never{% endif %}.
+  {% if s.type == 'postgres' %}<a href="/connectors/{{ s.id }}/tables">Pick its tables</a>{% endif %}</p>{% endif %}
+{% if s.readable and s.tables %}
+<table data-table>
+  <thead><tr><th data-dh-filter>Schema</th><th>Table</th><th>Columns</th></tr></thead>
+  <tbody>
+  {% for t in s.tables %}
+  <tr><td>{{ t.schema }}</td><td><a href="/data/{{ s.name | urlencode }}/{{ t.schema | urlencode }}/{{ t.name | urlencode }}">{{ t.name }}</a></td>
+      <td class="num">{{ t.columns | length }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% elif s.readable and s.mount and s.mount.state == 'mounted' %}
+<p class="muted">No tables mounted.</p>
+{% elif not s.readable %}
+<p class="muted">You can't read this source, so its tables aren't shown. Ask whoever manages users for one of the roles above.</p>
+{% endif %}
+
+{% else %}
+<h2 id="sources">Sources</h2>
+{% if sources %}
+<table data-table>
+  <thead><tr><th>Source</th><th>State</th><th>Readable by</th><th>Tables</th></tr></thead>
+  <tbody>
+  {% for s in sources %}
+  <tr><td><a href="/data/{{ s.name | urlencode }}"><code>{{ s.name }}</code></a></td><td>{{ state(s) }}</td>
+      <td>{% for r in s.roles %}<code>{{ r }}</code>{{ ', ' if not loop.last }}{% else %}<span class="muted">no role yet</span>{% endfor %}</td>
+      <td class="num">{{ s.tables | length if s.readable else '' }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No sources yet.{% if manage %} <a href="/connectors/new">Add one</a> to query a PostgreSQL database through the coordinator.{% endif %}</p>
+{% endif %}
+{% endif %}
+</div>
+</div>
+{% endblock %}
+{% block scripts %}{% include "tables.html" %}{% endblock %}

@@ -34,6 +34,7 @@ type liveQuery struct {
 	mu      sync.Mutex
 	db      *sql.DB // the instance it runs on, while it holds a slot; guarded by mu
 	quack   string  // and that slot's Quack server; guarded by mu
+	ran     string  // the Quack server it last ran on, kept after the slot goes back, for the statement log; guarded by mu
 }
 
 type liveKey struct{}
@@ -79,7 +80,7 @@ func onSlot(ctx context.Context, s *slot) {
 		lq.mu.Lock()
 		lq.db, lq.quack = nil, ""
 		if s != nil {
-			lq.db, lq.quack = s.db, s.srv.uri
+			lq.db, lq.quack, lq.ran = s.db, s.srv.uri, s.srv.uri
 			lq.running.Store(true)
 		}
 		lq.mu.Unlock()
