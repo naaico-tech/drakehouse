@@ -3,7 +3,7 @@
 Supports *, numbers, ranges (1-5), steps (*/15, 1-30/5) and lists (1,15). Weekday 0 and 7 are Sunday.
 When both day and weekday are restricted, either may match, as in standard cron.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 
 FIELDS = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
 
